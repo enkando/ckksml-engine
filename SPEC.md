@@ -89,7 +89,8 @@ Experimental, with no external review.
 | Sampling, secret keys, modulus limits | implemented |
 | Linear models: planning, encryption, evaluation, decryption | implemented |
 | Serialization of keys, models, requests and responses | implemented |
-| Python package, use from ckksml | planned |
+| Python package for linear models | implemented |
+| Use from ckksml | planned |
 | Comparison with Lattigo and OpenFHE | planned |
 | Products of ciphertexts, evaluation keys, rotations | planned |
 | Kernel models, forests, networks, nearest neighbours | planned |

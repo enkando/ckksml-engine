@@ -4,4 +4,5 @@
 
 pub mod modulus;
 pub mod ntt;
+pub mod sample;
 pub mod security;

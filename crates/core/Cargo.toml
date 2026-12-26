@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 getrandom = "0.4"
 rand_chacha = "0.10"
+rayon = "1.11"
 zeroize = { version = "1.9", features = ["derive"] }
 
 [lints.rust]

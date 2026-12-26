@@ -56,6 +56,13 @@ evaluation key.
 
 The module documentation of `linear` describes the two layouts.
 
+## Stored and sent data
+
+Objects start with a format version and are read without trusting any length. A secret key is stored as the 32-byte seed
+it comes from. Residues take 50 bits each, so the request for one sample with 30 features and two primes has 447 bytes.
+Each plan has a random identifier, and data of another plan is refused. Parameters below the security level are refused
+when they are read, not only when they are planned.
+
 ## Threat model
 
 - The server follows the protocol but may study everything it receives. It never holds the secret key.
@@ -81,7 +88,8 @@ Experimental, with no external review.
 | Negacyclic number-theoretic transform | implemented |
 | Sampling, secret keys, modulus limits | implemented |
 | Linear models: planning, encryption, evaluation, decryption | implemented |
-| Serialization, Python package, use from ckksml | planned |
+| Serialization of keys, models, requests and responses | implemented |
+| Python package, use from ckksml | planned |
 | Comparison with Lattigo and OpenFHE | planned |
 | Products of ciphertexts, evaluation keys, rotations | planned |
 | Kernel models, forests, networks, nearest neighbours | planned |

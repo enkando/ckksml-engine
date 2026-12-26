@@ -1,0 +1,475 @@
+//! Encryption, decryption and the operations on ciphertexts.
+//!
+//! Every ciphertext of a level has the scale of that level. The operations with a product take whole sums, so that a
+//! sum costs one relinearization and one rescaling however many products it has.
+
+use zeroize::Zeroizing;
+
+use super::context::Context;
+use super::keys::{EvaluationKeys, Secret, SwitchKey, errors, small, uniform};
+use crate::sample::Seed;
+
+/// An encrypted vector: `c0 + c1 s` is the message times the scale of its level.
+#[derive(Clone)]
+pub struct Ciphertext {
+    pub(super) level: usize,
+    pub(super) c0: Vec<u64>,
+    pub(super) c1: Vec<u64>,
+    /// What generates `c1`, for a ciphertext that was just encrypted.
+    pub(super) seed: Option<Seed>,
+}
+
+impl Ciphertext {
+    /// Products that can still follow one another.
+    pub fn level(&self) -> usize {
+        self.level
+    }
+}
+
+/// An encoded vector that is not secret.
+#[derive(Clone, Debug)]
+pub struct Plain {
+    rows: Vec<u64>,
+    scale: f64,
+}
+
+impl Plain {
+    /// Bytes of memory.
+    pub fn bytes(&self) -> usize {
+        8 * self.rows.len()
+    }
+}
+
+/// A public weight of a sum.
+#[derive(Clone, Copy, Debug)]
+pub enum Weight<'a> {
+    /// The same weight for every slot.
+    Number(f64),
+    /// One weight for each slot, encoded with the scale of the sum or any other.
+    Vector(&'a Plain),
+}
+
+/// Why an operation is not possible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The computation is deeper than its parameters.
+    NoLevelLeft,
+    /// The keys do not have this rotation.
+    NoRotation(usize),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoLevelLeft => write!(f, "the computation is deeper than its parameters allow"),
+            Self::NoRotation(k) => write!(f, "there is no key to rotate by {k} slots"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Slots of the blocks in which sums of 128-bit products are accumulated.
+const BLOCK: usize = 512;
+
+impl Context {
+    /// Encrypts at the top level. Missing slots are zero.
+    pub fn encrypt(&self, secret: &Secret, slots: &[f64]) -> Ciphertext {
+        let level = self.top();
+        let count = self.count(level);
+        let (seed, noise) = (Seed::random(), Seed::random());
+        let c1 = uniform(self, &seed, 0, count);
+        let mut c0 = self.transform_slots(slots, self.scale(level), count);
+        let e = Zeroizing::new(small(self, &errors(self, &noise, 0), count));
+        let n = self.size();
+        self.for_rows(&mut c0, |i, row| {
+            let (m, at) = (self.tables()[i].modulus(), i * n..(i + 1) * n);
+            let masks = c1[at.clone()].iter().zip(&secret.rows[at.clone()]);
+            for ((x, &e), (&a, &s)) in row.iter_mut().zip(&e[at]).zip(masks) {
+                *x = m.sub(m.add(*x, e), m.mul(a, s));
+            }
+        });
+        Ciphertext { level, c0, c1, seed: Some(seed) }
+    }
+
+    /// The slots of a ciphertext.
+    pub fn decrypt(&self, secret: &Secret, x: &Ciphertext) -> Vec<f64> {
+        let n = self.size();
+        let mut rows = Zeroizing::new(x.c0.clone());
+        self.for_rows(&mut rows, |i, row| {
+            let (m, at) = (self.tables()[i].modulus(), i * n..(i + 1) * n);
+            for ((x, &c), &s) in row.iter_mut().zip(&x.c1[at.clone()]).zip(&secret.rows[at]) {
+                *x = m.add(*x, m.mul(c, s));
+            }
+        });
+        self.embedding.slot_values(&Zeroizing::new(self.centered(&rows)), self.scale(x.level))
+    }
+
+    /// Encodes a public vector for products and additions up to `level`.
+    pub fn encode(&self, slots: &[f64], level: usize) -> Plain {
+        let scale = self.scale(level);
+        Plain { rows: self.transform_slots(slots, scale, self.count(level)), scale }
+    }
+
+    fn map(&self, x: &Ciphertext, f: impl Fn(usize, &mut [u64], &mut [u64]) + Sync + Send) -> Ciphertext {
+        let (mut c0, mut c1) = (x.c0.clone(), x.c1.clone());
+        self.for_row_pairs(&mut c0, &mut c1, f);
+        Ciphertext { level: x.level, c0, c1, seed: None }
+    }
+
+    /// Both ciphertexts at the lower of their levels.
+    fn aligned(&self, x: &Ciphertext, y: &Ciphertext) -> Result<(Ciphertext, Ciphertext), Error> {
+        let level = x.level.min(y.level);
+        Ok((self.at_level(x, level)?, self.at_level(y, level)?))
+    }
+
+    /// `x` at a lower level, with the exact scale of that level.
+    pub fn at_level(&self, x: &Ciphertext, level: usize) -> Result<Ciphertext, Error> {
+        if level == x.level {
+            return Ok(x.clone());
+        }
+        if level > x.level {
+            return Err(Error::NoLevelLeft);
+        }
+        self.weighted_sum(&[(x, Weight::Number(1.0))], level + 1)
+    }
+
+    /// `x + y`.
+    pub fn add(&self, x: &Ciphertext, y: &Ciphertext) -> Result<Ciphertext, Error> {
+        if x.level != y.level {
+            let (x, y) = self.aligned(x, y)?;
+            return self.add(&x, &y);
+        }
+        let n = self.size();
+        Ok(self.map(x, |i, c0, c1| {
+            let (m, at) = (self.tables()[i].modulus(), i * n..(i + 1) * n);
+            c0.iter_mut().zip(&y.c0[at.clone()]).for_each(|(a, &b)| *a = m.add(*a, b));
+            c1.iter_mut().zip(&y.c1[at]).for_each(|(a, &b)| *a = m.add(*a, b));
+        }))
+    }
+
+    /// `x - y`.
+    pub fn sub(&self, x: &Ciphertext, y: &Ciphertext) -> Result<Ciphertext, Error> {
+        if x.level != y.level {
+            let (x, y) = self.aligned(x, y)?;
+            return self.sub(&x, &y);
+        }
+        let n = self.size();
+        Ok(self.map(x, |i, c0, c1| {
+            let (m, at) = (self.tables()[i].modulus(), i * n..(i + 1) * n);
+            c0.iter_mut().zip(&y.c0[at.clone()]).for_each(|(a, &b)| *a = m.sub(*a, b));
+            c1.iter_mut().zip(&y.c1[at]).for_each(|(a, &b)| *a = m.sub(*a, b));
+        }))
+    }
+
+    /// `-x`.
+    pub fn neg(&self, x: &Ciphertext) -> Ciphertext {
+        self.map(x, |i, c0, c1| {
+            let m = self.tables()[i].modulus();
+            c0.iter_mut().chain(c1).for_each(|a| *a = m.neg(*a));
+        })
+    }
+
+    /// `x + value`, the same public value in every slot.
+    pub fn add_number(&self, x: &Ciphertext, value: f64) -> Ciphertext {
+        let value = (value * self.scale(x.level)).round() as i128;
+        let mut out = x.clone();
+        out.seed = None;
+        self.for_rows(&mut out.c0, |i, row| {
+            let m = self.tables()[i].modulus();
+            let v = m.from_integer(value);
+            row.iter_mut().for_each(|a| *a = m.add(*a, v));
+        });
+        out
+    }
+
+    /// `x + y`, with `y` encoded at the level of `x`.
+    pub fn add_plain(&self, x: &Ciphertext, y: &Plain) -> Ciphertext {
+        assert!(y.scale == self.scale(x.level), "the vector was encoded for another level");
+        let (n, mut out) = (self.size(), x.clone());
+        out.seed = None;
+        self.for_rows(&mut out.c0, |i, row| {
+            let m = self.tables()[i].modulus();
+            row.iter_mut().zip(&y.rows[i * n..]).for_each(|(a, &b)| *a = m.add(*a, b));
+        });
+        out
+    }
+
+    /// The sum of `weight * x`, computed at `level > 0`; the result is one level lower. Terms may come from any level
+    /// from there up: the weights absorb the differences of scale.
+    pub fn weighted_sum(&self, terms: &[(&Ciphertext, Weight)], level: usize) -> Result<Ciphertext, Error> {
+        if level == 0 || terms.iter().any(|(x, _)| x.level < level) {
+            return Err(Error::NoLevelLeft);
+        }
+        let (n, count, scale) = (self.size(), self.count(level), self.scale(level));
+        let number = |x: &Ciphertext, w: f64| (w * scale * (scale / self.scale(x.level))).round() as i128;
+        let vector_fits = |x: &Ciphertext, p: &Plain| {
+            (p.scale * self.scale(x.level) / (scale * scale) - 1.0).abs() < 1e-14 && p.rows.len() >= count * n
+        };
+        let (mut c0, mut c1) = (vec![0; count * n], vec![0; count * n]);
+        self.for_row_pairs(&mut c0, &mut c1, |i, r0, r1| {
+            let (m, wide) = (self.tables()[i].modulus(), self.wide(i));
+            let numbers: Vec<u64> = terms
+                .iter()
+                .map(|(x, w)| match w {
+                    Weight::Number(w) => m.from_integer(number(x, *w)),
+                    Weight::Vector(_) => 0,
+                })
+                .collect();
+            for (b, (r0, r1)) in r0.chunks_mut(BLOCK).zip(r1.chunks_mut(BLOCK)).enumerate() {
+                let at = i * n + b * BLOCK..i * n + b * BLOCK + r0.len();
+                let (mut s0, mut s1) = ([0_u128; BLOCK], [0_u128; BLOCK]);
+                for ((x, w), &number) in terms.iter().zip(&numbers) {
+                    let values = x.c0[at.clone()].iter().zip(&x.c1[at.clone()]);
+                    let sums = s0.iter_mut().zip(&mut s1).zip(values);
+                    match w {
+                        Weight::Number(_) => sums.for_each(|((s0, s1), (&x0, &x1))| {
+                            *s0 += u128::from(x0) * u128::from(number);
+                            *s1 += u128::from(x1) * u128::from(number);
+                        }),
+                        Weight::Vector(p) => {
+                            debug_assert!(vector_fits(x, p), "the vector was encoded for another level");
+                            sums.zip(&p.rows[at.clone()]).for_each(|(((s0, s1), (&x0, &x1)), &w)| {
+                                *s0 += u128::from(x0) * u128::from(w);
+                                *s1 += u128::from(x1) * u128::from(w);
+                            });
+                        }
+                    }
+                }
+                r0.iter_mut().zip(&s0).for_each(|(r, &s)| *r = wide.reduce(s));
+                r1.iter_mut().zip(&s1).for_each(|(r, &s)| *r = wide.reduce(s));
+            }
+        });
+        rayon::join(|| self.rescale(&mut c0, level), || self.rescale(&mut c1, level));
+        Ok(Ciphertext { level: level - 1, c0, c1, seed: None })
+    }
+
+    /// The sum of the products of pairs of ciphertexts, one level below the lowest of them.
+    pub fn sum_of_products(
+        &self,
+        keys: &EvaluationKeys,
+        terms: &[(&Ciphertext, &Ciphertext)],
+    ) -> Result<Ciphertext, Error> {
+        let level = terms.iter().map(|(x, y)| x.level.min(y.level)).min().expect("a sum has at least one term");
+        if level == 0 {
+            return Err(Error::NoLevelLeft);
+        }
+        if terms.iter().any(|(x, y)| x.level.max(y.level) > level) {
+            let lowered = |x: &Ciphertext| self.at_level(x, level);
+            let pairs: Vec<_> =
+                terms.iter().map(|(x, y)| Ok((lowered(x)?, lowered(y)?))).collect::<Result<_, Error>>()?;
+            return self.sum_of_products(keys, &pairs.iter().map(|(x, y)| (x, y)).collect::<Vec<_>>());
+        }
+        let (n, count) = (self.size(), self.count(level));
+        // d0 + d1 s + d2 s^2
+        let mut d = vec![0; 3 * count * n];
+        let (d01, d2) = d.split_at_mut(2 * count * n);
+        let (d0, d1) = d01.split_at_mut(count * n);
+        self.for_row_pairs(d2, d0, |i, r2, r0| self.products_row(terms, i, r2, r0));
+        self.for_rows(d1, |i, row| self.cross_row(terms, i, row));
+        let [mut c0, mut c1] = self.switch(d2, level, &keys.relinearization);
+        let add = |c: &mut [u64], d: &[u64]| {
+            self.for_rows(&mut c[..count * n], |i, row| {
+                let (m, p) = (self.tables()[i].modulus(), self.special_product()[i]);
+                row.iter_mut().zip(&d[i * n..]).for_each(|(x, &y)| *x = m.add(*x, m.mul_factor(y, p)));
+            });
+        };
+        add(&mut c0, d0);
+        add(&mut c1, d1);
+        rayon::join(|| self.lower_and_rescale(&mut c0, level), || self.lower_and_rescale(&mut c1, level));
+        Ok(Ciphertext { level: level - 1, c0, c1, seed: None })
+    }
+
+    fn products_row(&self, terms: &[(&Ciphertext, &Ciphertext)], i: usize, r2: &mut [u64], r0: &mut [u64]) {
+        let (n, wide) = (self.size(), self.wide(i));
+        for (b, (r2, r0)) in r2.chunks_mut(BLOCK).zip(r0.chunks_mut(BLOCK)).enumerate() {
+            let at = i * n + b * BLOCK..i * n + b * BLOCK + r0.len();
+            let (mut s0, mut s2) = ([0_u128; BLOCK], [0_u128; BLOCK]);
+            for (x, y) in terms {
+                let zeros = x.c0[at.clone()].iter().zip(&y.c0[at.clone()]);
+                s0.iter_mut().zip(zeros).for_each(|(s, (&a, &b))| *s += u128::from(a) * u128::from(b));
+                let ones = x.c1[at.clone()].iter().zip(&y.c1[at.clone()]);
+                s2.iter_mut().zip(ones).for_each(|(s, (&a, &b))| *s += u128::from(a) * u128::from(b));
+            }
+            r0.iter_mut().zip(&s0).for_each(|(r, &s)| *r = wide.reduce(s));
+            r2.iter_mut().zip(&s2).for_each(|(r, &s)| *r = wide.reduce(s));
+        }
+    }
+
+    fn cross_row(&self, terms: &[(&Ciphertext, &Ciphertext)], i: usize, row: &mut [u64]) {
+        let (n, wide) = (self.size(), self.wide(i));
+        for (b, row) in row.chunks_mut(BLOCK).enumerate() {
+            let at = i * n + b * BLOCK..i * n + b * BLOCK + row.len();
+            let mut sums = [0_u128; BLOCK];
+            for (x, y) in terms {
+                let one = x.c0[at.clone()].iter().zip(&y.c1[at.clone()]);
+                if std::ptr::eq(*x, *y) {
+                    sums.iter_mut().zip(one).for_each(|(s, (&a, &b))| *s += u128::from(2 * a) * u128::from(b));
+                    continue;
+                }
+                let other = x.c1[at.clone()].iter().zip(&y.c0[at.clone()]);
+                for ((s, (&a, &b)), (&c, &d)) in sums.iter_mut().zip(one).zip(other) {
+                    *s += u128::from(a) * u128::from(b) + u128::from(c) * u128::from(d);
+                }
+            }
+            row.iter_mut().zip(&sums).for_each(|(r, &s)| *r = wide.reduce(s));
+        }
+    }
+
+    /// `P d t` under the new secret, over the primes of the level and the special ones, where `t` is the old secret.
+    fn switch(&self, d: &[u64], level: usize, key: &SwitchKey) -> [Vec<u64>; 2] {
+        let (n, count) = (self.size(), self.count(level));
+        let mut coefficients = d.to_vec();
+        self.for_rows(&mut coefficients, |i, row| self.tables()[i].inverse(row));
+        let prepare = |digit: std::ops::Range<usize>| {
+            let rows: Vec<&[u64]> = coefficients[digit.start * n..digit.end * n].chunks_exact(n).collect();
+            let prepared = self.raise(&digit).prepare(&rows);
+            (digit, prepared)
+        };
+        let digits: Vec<_> = self.digits(count).into_iter().map(prepare).collect();
+        let total = count + self.chain().special.len();
+        let (mut c0, mut c1) = (vec![0; total * n], vec![0; total * n]);
+        self.for_row_pairs(&mut c0, &mut c1, |row, r0, r1| {
+            let i = self.table_of_row(row, count);
+            let (table, wide, at) = (&self.tables()[i], self.wide(i), i * n..(i + 1) * n);
+            let (mut raised, mut s0, mut s1) = (vec![0; n], vec![0_u128; n], vec![0_u128; n]);
+            for ((digit, prepared), part) in digits.iter().zip(&key.parts) {
+                let values = if digit.contains(&row) {
+                    &d[row * n..(row + 1) * n]
+                } else {
+                    self.raise(digit).write(prepared, i, &mut raised);
+                    table.forward(&mut raised);
+                    &raised
+                };
+                let keys = part.b[at.clone()].iter().zip(&part.a[at.clone()]);
+                for (((s0, s1), &x), (&b, &a)) in s0.iter_mut().zip(&mut s1).zip(values).zip(keys) {
+                    *s0 += u128::from(x) * u128::from(b);
+                    *s1 += u128::from(x) * u128::from(a);
+                }
+            }
+            r0.iter_mut().zip(&s0).for_each(|(r, &s)| *r = wide.reduce(s));
+            r1.iter_mut().zip(&s1).for_each(|(r, &s)| *r = wide.reduce(s));
+        });
+        [c0, c1]
+    }
+
+    /// Rotates the slots to the left by `k` positions.
+    pub fn rotate(&self, keys: &EvaluationKeys, x: &Ciphertext, k: usize) -> Result<Ciphertext, Error> {
+        let k = k % self.slots();
+        if k == 0 {
+            return Ok(x.clone());
+        }
+        let rotation = keys.rotations.get(&k).ok_or(Error::NoRotation(k))?;
+        let [mut s0, mut s1] = self.switch(&x.c1, x.level, &rotation.key);
+        rayon::join(|| self.lower(&mut s0, x.level), || self.lower(&mut s1, x.level));
+        let n = self.size();
+        let (mut c0, mut c1) = (vec![0; s0.len()], vec![0; s0.len()]);
+        self.for_row_pairs(&mut c0, &mut c1, |i, r0, r1| {
+            let (m, at) = (self.tables()[i].modulus(), i * n..(i + 1) * n);
+            let (s0, s1, x0) = (&s0[at.clone()], &s1[at.clone()], &x.c0[at]);
+            for ((r0, r1), &j) in r0.iter_mut().zip(r1).zip(&rotation.order) {
+                let j = j as usize;
+                *r0 = m.add(s0[j], x0[j]);
+                *r1 = s1[j];
+            }
+        });
+        Ok(Ciphertext { level: x.level, c0, c1, seed: None })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ckks::chain::Shape;
+
+    struct Setup {
+        c: Context,
+        s: Secret,
+        keys: EvaluationKeys,
+        x: Vec<f64>,
+        y: Vec<f64>,
+    }
+
+    fn setup(depth: usize, scale_bits: u32, special: usize) -> Setup {
+        let c = Context::new(Shape { n: 1 << 11, depth, scale_bits, base_bits: 60, special }).unwrap();
+        let s = Secret::random(&c);
+        let keys = EvaluationKeys::new(&c, &s, &[1, 5, 1023]);
+        let x = (0..c.slots()).map(|i| (i as f64 * 0.37).sin()).collect();
+        let y = (0..c.slots()).map(|i| (i as f64 * 0.11).cos() * 1.5).collect();
+        Setup { c, s, keys, x, y }
+    }
+
+    #[track_caller]
+    fn check(t: &Setup, got: &Ciphertext, tolerance: f64, expected: impl Fn(usize) -> f64) {
+        let got = t.c.decrypt(&t.s, got);
+        let error = got.iter().enumerate().map(|(i, g)| (g - expected(i)).abs()).fold(0.0, f64::max);
+        assert!(error < tolerance, "error {error:e}");
+    }
+
+    #[test]
+    fn additions_and_constants() {
+        let t = setup(3, 40, 1);
+        let (x, y) = (t.c.encrypt(&t.s, &t.x), t.c.encrypt(&t.s, &t.y));
+        check(&t, &x, 1e-8, |i| t.x[i]);
+        check(&t, &t.c.add(&x, &y).unwrap(), 1e-8, |i| t.x[i] + t.y[i]);
+        check(&t, &t.c.sub(&x, &y).unwrap(), 1e-8, |i| t.x[i] - t.y[i]);
+        check(&t, &t.c.neg(&x), 1e-8, |i| -t.x[i]);
+        check(&t, &t.c.add_number(&x, -2.5), 1e-8, |i| t.x[i] - 2.5);
+        check(&t, &t.c.add_plain(&x, &t.c.encode(&t.y, 3)), 1e-8, |i| t.x[i] + t.y[i]);
+    }
+
+    #[test]
+    fn products_down_to_the_last_level() {
+        for (depth, scale_bits, special) in [(1, 45, 1), (5, 40, 1), (5, 40, 2), (6, 50, 3), (6, 35, 5)] {
+            let t = setup(depth, scale_bits, special);
+            let (mut x, y) = (t.c.encrypt(&t.s, &t.x), t.c.encrypt(&t.s, &t.y));
+            for k in 1..=depth {
+                x = t.c.sum_of_products(&t.keys, &[(&x, &y)]).unwrap();
+                assert_eq!(x.level(), depth - k);
+                check(&t, &x, 2e4 * 1.5_f64.powi(k as i32) / f64::from(scale_bits).exp2(), |i| {
+                    t.x[i] * t.y[i].powi(k as i32)
+                });
+            }
+            assert_eq!(t.c.sum_of_products(&t.keys, &[(&x, &y)]).err(), Some(Error::NoLevelLeft));
+        }
+    }
+
+    #[test]
+    fn sums_mix_levels() {
+        let t = setup(4, 40, 2);
+        let (x, y) = (t.c.encrypt(&t.s, &t.x), t.c.encrypt(&t.s, &t.y));
+        let square = t.c.sum_of_products(&t.keys, &[(&x, &x)]).unwrap();
+        let sum = t.c.sum_of_products(&t.keys, &[(&x, &y), (&square, &x), (&y, &y)]).unwrap();
+        check(&t, &sum, 1e-7, |i| t.x[i] * t.y[i] + t.x[i].powi(3) + t.y[i] * t.y[i]);
+        let weighted = [(&x, Weight::Number(0.5)), (&square, Weight::Number(-3.0)), (&y, Weight::Number(100.0))];
+        check(&t, &t.c.weighted_sum(&weighted, 3).unwrap(), 1e-6, |i| {
+            0.5 * t.x[i] - 3.0 * t.x[i].powi(2) + 100.0 * t.y[i]
+        });
+        let (p, q) = (t.c.encode(&t.x, 4), t.c.encode(&t.y, 4));
+        let vectors = [(&x, Weight::Vector(&p)), (&y, Weight::Vector(&q))];
+        check(&t, &t.c.weighted_sum(&vectors, 4).unwrap(), 1e-7, |i| t.x[i].powi(2) + t.y[i].powi(2));
+        check(&t, &t.c.add(&x, &sum).unwrap(), 1e-7, |i| t.x[i] + t.x[i] * t.y[i] + t.x[i].powi(3) + t.y[i] * t.y[i]);
+    }
+
+    #[test]
+    fn rotations_at_every_level() {
+        let t = setup(3, 40, 2);
+        let mut x = t.c.encrypt(&t.s, &t.x);
+        for level in (0..=3).rev() {
+            for k in [0, 1, 5, 1023] {
+                check(&t, &t.c.rotate(&t.keys, &x, k).unwrap(), 1e-7, |i| t.x[(i + k) % 1024]);
+            }
+            if level > 0 {
+                x = t.c.at_level(&x, level - 1).unwrap();
+            }
+        }
+        assert_eq!(t.c.rotate(&t.keys, &x, 2).err(), Some(Error::NoRotation(2)));
+    }
+
+    #[test]
+    fn another_key_decrypts_nothing() {
+        let t = setup(1, 40, 1);
+        let other = t.c.decrypt(&Secret::random(&t.c), &t.c.encrypt(&t.s, &t.x));
+        assert!(other.iter().zip(&t.x).filter(|(a, b)| (*a - *b).abs() < 1.0).count() < 20);
+    }
+}

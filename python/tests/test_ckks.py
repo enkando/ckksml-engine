@@ -32,6 +32,20 @@ def test_a_client_and_a_server_that_share_only_bytes(setup):
     assert result.level == 1 and server_keys.steps() == [1, 7]
 
 
+def test_one_sum_of_products_and_weighted_terms(setup):
+    context, secret, keys = setup
+    x, y = np.random.default_rng(1).uniform(-1, 1, (2, context.slots))
+    a, b = context.encrypt(secret, x), context.encrypt(secret, y)
+    square = context.sum_of_products(keys, [(a, a)])
+    result = context.sum(keys, [(square, b), (square, square)], [a, square], [0.5, context.encode(y, 2)], 2)
+    np.testing.assert_allclose(context.decrypt(secret, result), 2 * x**2 * y + x**4 + x / 2, atol=1e-6)
+    assert result.level == 1
+    got = context.decrypt(secret, context.sub_plain(a, context.encode(y, 3)))
+    np.testing.assert_allclose(got, x - y, atol=1e-6)
+    with pytest.raises(ValueError, match="one weight for each term"):
+        context.sum(keys, [(a, b)], [a], [], 3)
+
+
 def test_new_ciphertexts_take_half_the_bytes(setup):
     context, secret, keys = setup
     new = context.encrypt(secret, np.ones(4))

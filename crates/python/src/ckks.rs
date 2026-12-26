@@ -251,6 +251,11 @@ impl Context {
         run(py, || self.0.add_plain(&x.0, &y.0)).map(Ciphertext).map_err(refuse)
     }
 
+    /// `x - y`, with `y` encoded at the level of `x`.
+    fn sub_plain(&self, py: Python, x: &Ciphertext, y: &Plaintext) -> PyResult<Ciphertext> {
+        run(py, || self.0.sub_plain(&x.0, &y.0)).map(Ciphertext).map_err(refuse)
+    }
+
     /// `x` at a lower level.
     fn at_level(&self, py: Python, x: &Ciphertext, level: usize) -> PyResult<Ciphertext> {
         run(py, || self.0.at_level(&x.0, level)).map(Ciphertext).map_err(refuse)
@@ -268,16 +273,7 @@ impl Context {
         if terms.is_empty() || terms.len() != weights.len() {
             return Err(PyValueError::new_err("a sum needs one weight for each term"));
         }
-        let sum = || {
-            let terms = terms.iter().zip(&weights).map(|(x, w)| {
-                let w = match w {
-                    Weight::Number(w) => ckks::Weight::Number(*w),
-                    Weight::Vector(p) => ckks::Weight::Vector(&p.get().0),
-                };
-                (&x.get().0, w)
-            });
-            self.0.weighted_sum(&terms.collect::<Vec<_>>(), level)
-        };
+        let sum = || self.0.weighted_sum(&weighted(&terms, &weights), level);
         run(py, sum).map(Ciphertext).map_err(refuse)
     }
 
@@ -298,10 +294,41 @@ impl Context {
         run(py, sum).map(Ciphertext).map_err(refuse)
     }
 
+    /// The sum of `x * y` over the pairs and of `weight * x` over the terms, with one relinearization and one rescaling:
+    /// computed at `level`, the result is one level lower. The ciphertexts may come from any level from there up.
+    #[pyo3(signature = (keys, pairs, terms, weights, level))]
+    #[allow(clippy::too_many_arguments)]
+    fn sum(
+        &self,
+        py: Python,
+        keys: &EvaluationKeys,
+        pairs: Vec<(Py<Ciphertext>, Py<Ciphertext>)>,
+        terms: Vec<Py<Ciphertext>>,
+        weights: Vec<Weight>,
+        level: usize,
+    ) -> PyResult<Ciphertext> {
+        if terms.len() != weights.len() || pairs.is_empty() && terms.is_empty() {
+            return Err(PyValueError::new_err("a sum needs something to add, and one weight for each term"));
+        }
+        let sum = || {
+            let pairs: Vec<_> = pairs.iter().map(|(x, y)| (&x.get().0, &y.get().0)).collect();
+            self.0.sum(&keys.0, &pairs, &weighted(&terms, &weights), level)
+        };
+        run(py, sum).map(Ciphertext).map_err(refuse)
+    }
+
     /// Rotates the slots to the left.
     fn rotate(&self, py: Python, keys: &EvaluationKeys, x: &Ciphertext, k: usize) -> PyResult<Ciphertext> {
         run(py, || self.0.rotate(&keys.0, &x.0, k)).map(Ciphertext).map_err(refuse)
     }
+}
+
+fn weighted<'a>(terms: &'a [Py<Ciphertext>], weights: &'a [Weight]) -> Vec<(&'a ckks::Ciphertext, ckks::Weight<'a>)> {
+    let weight = |w: &'a Weight| match w {
+        Weight::Number(w) => ckks::Weight::Number(*w),
+        Weight::Vector(p) => ckks::Weight::Vector(&p.get().0),
+    };
+    terms.iter().zip(weights).map(|(x, w)| (&x.get().0, weight(w))).collect()
 }
 
 /// Adds the submodule `ckks`.

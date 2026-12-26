@@ -75,36 +75,60 @@ impl Context {
         numbers: &[i128],
         level: usize,
     ) -> [Rows; 2] {
-        let (n, count) = (self.size(), self.count(level));
+        let count = self.count(level);
         let sums = |i: usize, _: &mut [f64], s: [&mut [f64]; 2]| {
-            let (at, m) = (i * n..(i + 1) * n, self.tables()[i].modulus());
-            let mut rows = Vec::with_capacity(terms.len());
-            for ((x, weight), &number) in terms.iter().zip(numbers) {
-                rows.push(WeightedRow {
-                    x: [Row::new(&x.c0, &at), Row::new(&x.c1, &at)],
-                    number: m.from_integer(number),
-                    vector: if let Weight::Vector(w) = weight { Some(Row::new(&w.rows, &at)) } else { None },
-                });
-            }
+            let rows = self.weighted_row(terms, numbers, i);
             run(WeightedSum { q: self.vector(i).prime(), terms: &rows, s });
         };
         self.divide_sums(&self.rescale[level - 1], count - 1, count, sums, [None, None])
     }
 
-    /// The sums of `x0 y0`, `x0 y1 + x1 y0` and `x1 y1` over the terms.
-    pub(super) fn products_with_vectors(&self, terms: &[(&Ciphertext, &Ciphertext)], count: usize) -> [Rows; 3] {
+    /// Row `i` of the terms of a weighted sum.
+    fn weighted_row<'a>(
+        &self,
+        terms: &[(&'a Ciphertext, Weight<'a>)],
+        numbers: &[i128],
+        i: usize,
+    ) -> Vec<WeightedRow<'a>> {
+        let (at, m) = (i * self.size()..(i + 1) * self.size(), self.tables()[i].modulus());
+        let row = |(&(x, weight), &number): (&(&'a Ciphertext, Weight<'a>), &i128)| WeightedRow {
+            x: [Row::new(&x.c0, &at), Row::new(&x.c1, &at)],
+            number: m.from_integer(number),
+            vector: if let Weight::Vector(w) = weight { Some(Row::new(&w.rows, &at)) } else { None },
+        };
+        terms.iter().zip(numbers).map(row).collect()
+    }
+
+    /// The sums of `x0 y0`, `x0 y1 + x1 y0` and `x1 y1` over the products, with the terms of a weighted sum added to the
+    /// first two.
+    pub(super) fn products_with_vectors(
+        &self,
+        products: &[(&Ciphertext, &Ciphertext)],
+        terms: &[(&Ciphertext, Weight)],
+        numbers: &[i128],
+        count: usize,
+    ) -> [Rows; 3] {
         let n = self.size();
         let mut d = [(); 3].map(|()| Rows::unspecified(count * n));
         let [d0, d1, d2] = &mut d;
         let rows = d0.par_chunks_exact_mut(n).zip(d1.par_chunks_exact_mut(n)).zip(d2.par_chunks_exact_mut(n));
-        rows.enumerate().for_each(|(i, ((d0, d1), d2))| {
-            let at = i * n..(i + 1) * n;
-            let mut rows = Vec::with_capacity(terms.len());
-            for (x, y) in terms {
-                rows.push([&x.c0, &x.c1, &y.c0, &y.c1].map(|rows| Row::new(rows, &at)));
-            }
-            run(TensorProducts { q: self.vector(i).prime(), terms: &rows, out: [d0, d1, d2] });
-        });
+        rows.enumerate().for_each_init(
+            || Rows::unspecified(2 * n),
+            |buffer, (i, ((d0, d1), d2))| {
+                let at = i * n..(i + 1) * n;
+                let mut rows = Vec::with_capacity(products.len());
+                for (x, y) in products {
+                    rows.push([&x.c0, &x.c1, &y.c0, &y.c1].map(|rows| Row::new(rows, &at)));
+                }
+                let q = self.vector(i).prime();
+                let (s0, s1) = buffer.split_at_mut(n);
+                s0.fill(0.0);
+                s1.fill(0.0);
+                let terms = self.weighted_row(terms, numbers, i);
+                run(WeightedSum { q, terms: &terms, s: [&mut *s0, &mut *s1] });
+                run(TensorProducts { q, terms: &rows, start: [s0, s1], out: [d0, d1, d2] });
+            },
+        );
         d
     }
 
@@ -287,10 +311,12 @@ impl Kernel for WeightedSum<'_> {
     }
 }
 
-/// The three sums of products of two ciphertexts, for terms `[x0, x1, y0, y1]`.
+/// The three sums of products of two ciphertexts, for terms `[x0, x1, y0, y1]`. The first two begin with reduced
+/// values.
 struct TensorProducts<'a> {
     q: Prime,
     terms: &'a [[Row<'a>; 4]],
+    start: [&'a [f64]; 2],
     out: [&'a mut [u64]; 3],
 }
 
@@ -298,10 +324,14 @@ impl Kernel for TensorProducts<'_> {
     #[inline(always)]
     fn call<L: Lanes>(self) {
         let q = self.q.splat::<L>();
+        let [start0, start1] = self.start.map(|s| s.as_chunks().0);
         let [d0, d1, d2] = self.out.map(|d| d.as_chunks_mut::<LANES>().0);
         for start in (0..d0.len()).step_by(BLOCK) {
             let block = start..(start + BLOCK).min(d0.len());
             let mut sums = [[L::splat(0.0); 3]; BLOCK];
+            for (s, i) in sums.iter_mut().zip(block.clone()) {
+                (s[0], s[1]) = (L::load(&start0[i]), L::load(&start1[i]));
+            }
             for (k, term) in self.terms.iter().enumerate() {
                 for (s, i) in sums.iter_mut().zip(block.clone()) {
                     let [x0, x1] = [term[0].get::<L>(i), term[1].get::<L>(i)];

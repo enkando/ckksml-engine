@@ -9,6 +9,7 @@ use super::context::Context;
 use super::integers::Masks;
 use super::keys::{EvaluationKeys, Secret, SwitchKey, errors, uniform};
 use super::memory::Rows;
+use crate::modulus::Modulus;
 use crate::sample::Seed;
 
 /// An encrypted vector: `c0 + c1 s` is the message times the scale of its level.
@@ -184,6 +185,20 @@ impl Context {
 
     /// `x + y`, with `y` encoded at the level of `x`.
     pub fn add_plain(&self, x: &Ciphertext, y: &Plain) -> Result<Ciphertext, Error> {
+        self.with_plain(x, y, |m, a, b| m.add(a, b))
+    }
+
+    /// `x - y`, with `y` encoded at the level of `x`.
+    pub fn sub_plain(&self, x: &Ciphertext, y: &Plain) -> Result<Ciphertext, Error> {
+        self.with_plain(x, y, |m, a, b| m.sub(a, b))
+    }
+
+    fn with_plain(
+        &self,
+        x: &Ciphertext,
+        y: &Plain,
+        f: impl Fn(Modulus, u64, u64) -> u64 + Sync + Send,
+    ) -> Result<Ciphertext, Error> {
         if y.level != x.level {
             return Err(Error::OtherLevel);
         }
@@ -191,7 +206,7 @@ impl Context {
         out.seed = None;
         self.for_rows(&mut out.c0, |i, row| {
             let m = self.tables()[i].modulus();
-            row.iter_mut().zip(&y.rows[i * n..]).for_each(|(a, &b)| *a = m.add(*a, b));
+            row.iter_mut().zip(&y.rows[i * n..]).for_each(|(a, &b)| *a = f(m, *a, b));
         });
         Ok(out)
     }
@@ -199,27 +214,35 @@ impl Context {
     /// The sum of `weight * x`, computed at `level > 0`; the result is one level lower. Terms may come from any level
     /// from there up: the weights absorb the differences of scale.
     pub fn weighted_sum(&self, terms: &[(&Ciphertext, Weight)], level: usize) -> Result<Ciphertext, Error> {
+        let numbers = self.numbers(terms, level)?;
+        let [c0, c1] = if self.has_vectors() {
+            self.weighted_sum_with_vectors(terms, &numbers, level)
+        } else {
+            let [mut c0, mut c1] = self.weighted_rows(terms, &numbers, level);
+            rayon::join(|| self.rescale(&mut c0, level), || self.rescale(&mut c1, level));
+            [c0, c1]
+        };
+        Ok(Ciphertext { level: level - 1, c0, c1, seed: None })
+    }
+
+    /// The weights that are numbers, times the scale that they need at `level`. It also absorbs the difference of scale
+    /// of the terms from other levels.
+    fn numbers(&self, terms: &[(&Ciphertext, Weight)], level: usize) -> Result<Vec<i128>, Error> {
         if level == 0 || terms.iter().any(|(x, _)| x.level < level) {
             return Err(Error::NoLevelLeft);
         }
-        let fits = |x: &Ciphertext, w: &Weight| match w {
-            Weight::Number(_) => true,
-            Weight::Vector(p) => p.level == level && x.level == level,
-        };
-        if !terms.iter().all(|(x, w)| fits(x, w)) {
-            return Err(Error::OtherLevel);
-        }
-        let (n, count, scale) = (self.size(), self.count(level), self.scale(level));
-        // the weight of each number, which also absorbs the difference of scale of its term
+        let scale = self.scale(level);
         let number = |&(x, w): &(&Ciphertext, Weight)| match w {
-            Weight::Number(w) => (w * scale * (scale / self.scale(x.level))).round() as i128,
-            Weight::Vector(_) => 0,
+            Weight::Number(w) => Ok((w * scale * (scale / self.scale(x.level))).round() as i128),
+            Weight::Vector(p) if p.level == level && x.level == level => Ok(0),
+            Weight::Vector(_) => Err(Error::OtherLevel),
         };
-        let numbers: Vec<i128> = terms.iter().map(number).collect();
-        if self.has_vectors() {
-            let [c0, c1] = self.weighted_sum_with_vectors(terms, &numbers, level);
-            return Ok(Ciphertext { level: level - 1, c0, c1, seed: None });
-        }
+        terms.iter().map(number).collect()
+    }
+
+    /// The sum of the terms times their weights, not divided yet.
+    fn weighted_rows(&self, terms: &[(&Ciphertext, Weight)], numbers: &[i128], level: usize) -> [Rows; 2] {
+        let (n, count) = (self.size(), self.count(level));
         let (mut c0, mut c1) = (Rows::unspecified(count * n), Rows::unspecified(count * n));
         self.for_row_pairs(&mut c0, &mut c1, |i, r0, r1| {
             let (m, wide) = (self.tables()[i].modulus(), self.wide(i));
@@ -247,8 +270,7 @@ impl Context {
                 r1.iter_mut().zip(&s1).for_each(|(r, &s)| *r = wide.reduce(s));
             }
         });
-        rayon::join(|| self.rescale(&mut c0, level), || self.rescale(&mut c1, level));
-        Ok(Ciphertext { level: level - 1, c0, c1, seed: None })
+        [c0, c1]
     }
 
     /// The sum of the products of pairs of ciphertexts, one level below the lowest of them.
@@ -258,27 +280,52 @@ impl Context {
         terms: &[(&Ciphertext, &Ciphertext)],
     ) -> Result<Ciphertext, Error> {
         let level = terms.iter().map(|(x, y)| x.level.min(y.level)).min().expect("a sum has at least one term");
-        if level == 0 {
+        self.sum(keys, terms, &[], level)
+    }
+
+    /// The sum of the products of pairs of ciphertexts and of terms with public weights, computed at `level`. The result
+    /// is one level lower. The whole sum has the cost of one relinearization and one division, whatever its length.
+    pub fn sum(
+        &self,
+        keys: &EvaluationKeys,
+        products: &[(&Ciphertext, &Ciphertext)],
+        terms: &[(&Ciphertext, Weight)],
+        level: usize,
+    ) -> Result<Ciphertext, Error> {
+        if products.is_empty() {
+            return self.weighted_sum(terms, level);
+        }
+        let numbers = self.numbers(terms, level)?;
+        let levels = || products.iter().flat_map(|(x, y)| [x.level, y.level]);
+        if level == 0 || levels().any(|l| l < level) {
             return Err(Error::NoLevelLeft);
         }
-        if terms.iter().any(|(x, y)| x.level.max(y.level) > level) {
+        if levels().any(|l| l > level) {
             let lowered = |x: &Ciphertext| self.at_level(x, level);
             let pairs: Vec<_> =
-                terms.iter().map(|(x, y)| Ok((lowered(x)?, lowered(y)?))).collect::<Result<_, Error>>()?;
-            return self.sum_of_products(keys, &pairs.iter().map(|(x, y)| (x, y)).collect::<Vec<_>>());
+                products.iter().map(|(x, y)| Ok((lowered(x)?, lowered(y)?))).collect::<Result<_, Error>>()?;
+            return self.sum(keys, &pairs.iter().map(|(x, y)| (x, y)).collect::<Vec<_>>(), terms, level);
         }
         let (n, count) = (self.size(), self.count(level));
         // d0 + d1 s + d2 s^2
         if self.has_vectors() {
-            let [d0, d1, d2] = &self.products_with_vectors(terms, count);
+            let [d0, d1, d2] = &self.products_with_vectors(products, terms, &numbers, count);
             let [c0, c1] = self.relinearize_with_vectors([d0, d1, d2], level, &keys.relinearization);
             return Ok(Ciphertext { level: level - 1, c0, c1, seed: None });
         }
         let mut d = Rows::unspecified(3 * count * n);
         let (d01, d2) = d.split_at_mut(2 * count * n);
         let (d0, d1) = d01.split_at_mut(count * n);
-        self.for_row_pairs(d2, d0, |i, r2, r0| self.products_row(terms, i, r2, r0));
-        self.for_rows(d1, |i, row| self.cross_row(terms, i, row));
+        self.for_row_pairs(d2, d0, |i, r2, r0| self.products_row(products, i, r2, r0));
+        self.for_rows(d1, |i, row| self.cross_row(products, i, row));
+        if !terms.is_empty() {
+            let [t0, t1] = self.weighted_rows(terms, &numbers, level);
+            self.for_row_pairs(d0, d1, |i, r0, r1| {
+                let m = self.tables()[i].modulus();
+                r0.iter_mut().zip(&t0[i * n..]).for_each(|(x, &y)| *x = m.add(*x, y));
+                r1.iter_mut().zip(&t1[i * n..]).for_each(|(x, &y)| *x = m.add(*x, y));
+            });
+        }
         let [mut c0, mut c1] = self.switch(d2, level, &keys.relinearization);
         let add = |c: &mut [u64], d: &[u64]| {
             self.for_rows(&mut c[..count * n], |i, row| {
@@ -433,7 +480,9 @@ mod tests {
         check(&t, &t.c.sub(&x, &y).unwrap(), 1e-8, |i| t.x[i] - t.y[i]);
         check(&t, &t.c.neg(&x), 1e-8, |i| -t.x[i]);
         check(&t, &t.c.add_number(&x, -2.5), 1e-8, |i| t.x[i] - 2.5);
-        check(&t, &t.c.add_plain(&x, &t.c.encode(&t.y, 3)).unwrap(), 1e-8, |i| t.x[i] + t.y[i]);
+        let y = t.c.encode(&t.y, 3);
+        check(&t, &t.c.add_plain(&x, &y).unwrap(), 1e-8, |i| t.x[i] + t.y[i]);
+        check(&t, &t.c.sub_plain(&x, &y).unwrap(), 1e-8, |i| t.x[i] - t.y[i]);
     }
 
     #[test]
@@ -462,6 +511,11 @@ mod tests {
         let weighted = [(&x, Weight::Number(0.5)), (&square, Weight::Number(-3.0)), (&y, Weight::Number(100.0))];
         check(&t, &t.c.weighted_sum(&weighted, 3).unwrap(), 1e-6, |i| {
             0.5 * t.x[i] - 3.0 * t.x[i].powi(2) + 100.0 * t.y[i]
+        });
+        let p = t.c.encode(&t.y, 3);
+        let terms = [(&x, Weight::Number(-2.0)), (&square, Weight::Vector(&p))];
+        check(&t, &t.c.sum(&t.keys, &[(&square, &square), (&x, &square)], &terms, 3).unwrap(), 1e-7, |i| {
+            t.x[i].powi(4) + t.x[i].powi(3) - 2.0 * t.x[i] + t.x[i].powi(2) * t.y[i]
         });
         let (p, q) = (t.c.encode(&t.x, 4), t.c.encode(&t.y, 4));
         let vectors = [(&x, Weight::Vector(&p)), (&y, Weight::Vector(&q))];
@@ -494,15 +548,18 @@ mod tests {
             for level in 1..=depth {
                 let (x, y) = (t.c.at_level(&x, level).unwrap(), t.c.at_level(&y, level).unwrap());
                 let plain = t.c.encode(&t.y, level);
-                for step in [None, Some(0), Some(1)] {
+                for step in 0..4 {
                     let number = Weight::Number(-0.75);
+                    let terms = [(&x, number), (&y, Weight::Vector(&plain))];
+                    let products = [(&x, &y), (&x, &x)];
                     let compute = |c: &Context| match step {
-                        None => c.sum_of_products(&t.keys, &[(&x, &y), (&x, &x)]).unwrap(),
-                        Some(0) => c.weighted_sum(&[(&x, number), (&y, Weight::Vector(&plain))], level).unwrap(),
-                        Some(k) => c.rotate(&t.keys, &x, k).unwrap(),
+                        0 => c.sum_of_products(&t.keys, &products).unwrap(),
+                        1 => c.weighted_sum(&terms, level).unwrap(),
+                        2 => c.sum(&t.keys, &products, &terms, level).unwrap(),
+                        _ => c.rotate(&t.keys, &x, 1).unwrap(),
                     };
                     let (a, b) = (compute(&t.c), compute(&integers));
-                    assert!(*a.c0 == *b.c0 && *a.c1 == *b.c1, "depth {depth}, level {level}, {step:?}");
+                    assert!(*a.c0 == *b.c0 && *a.c1 == *b.c1, "depth {depth}, level {level}, step {step}");
                 }
             }
         }

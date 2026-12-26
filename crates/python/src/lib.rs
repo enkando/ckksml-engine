@@ -33,7 +33,7 @@ struct LinearPlan(linear::Plan);
 #[pymethods]
 impl LinearPlan {
     #[new]
-    #[pyo3(signature = (weights, intercepts, lower, upper, *, precision = 1e-6, security = 128))]
+    #[pyo3(signature = (weights, intercepts, lower, upper, *, precision = 1e-9, security = 128))]
     fn new(
         weights: PyReadonlyArray2<f64>,
         intercepts: PyReadonlyArray1<f64>,

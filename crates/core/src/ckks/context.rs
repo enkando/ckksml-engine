@@ -10,6 +10,7 @@ use rayon::prelude::*;
 use super::chain::{Chain, Shape};
 use super::convert::Converter;
 use super::embedding::Embedding;
+use super::memory::Rows;
 use crate::modulus::{Factor, Modulus, Wide, reduce_once};
 use crate::ntt::Ntt;
 
@@ -168,8 +169,8 @@ impl Context {
 
     /// Integer coefficients as a transformed polynomial over the first `count` primes. The time does not depend on the
     /// values, below `2^100` in absolute value.
-    pub(super) fn transform_integers(&self, x: &[i128], count: usize) -> Vec<u64> {
-        let mut out = vec![0; count * self.size()];
+    pub(super) fn transform_integers(&self, x: &[i128], count: usize) -> Rows {
+        let mut out = Rows::unspecified(count * self.size());
         self.for_rows(&mut out, |i, row| {
             row.iter_mut().zip(x).for_each(|(r, &c)| *r = self.wides[i].reduce_signed(c));
             self.tables[i].forward(row);
@@ -178,7 +179,7 @@ impl Context {
     }
 
     /// Real slots as a transformed polynomial over the first `count` primes.
-    pub(super) fn transform_slots(&self, slots: &[f64], scale: f64, count: usize) -> Vec<u64> {
+    pub(super) fn transform_slots(&self, slots: &[f64], scale: f64, count: usize) -> Rows {
         const WORD: f64 = 4_294_967_296.0;
         let integer = |c: &f64| {
             // in two parts, because the conversion to i128 may take a time that depends on the value
@@ -190,7 +191,7 @@ impl Context {
     }
 
     /// Divides by the primes of the rows after `kept`, rounding.
-    fn divide(&self, divider: &Divider, rows: &mut Vec<u64>, kept: usize, first_table: impl Fn(usize) -> usize + Sync) {
+    fn divide(&self, divider: &Divider, rows: &mut Rows, kept: usize, first_table: impl Fn(usize) -> usize + Sync) {
         let n = self.size();
         let (keep, remove) = rows.split_at_mut(kept * n);
         remove.par_chunks_exact_mut(n).enumerate().for_each(|(i, row)| self.tables[first_table(i)].inverse(row));
@@ -208,19 +209,19 @@ impl Context {
     }
 
     /// Divides a polynomial at `level > 0` by the prime of the level.
-    pub(super) fn rescale(&self, rows: &mut Vec<u64>, level: usize) {
+    pub(super) fn rescale(&self, rows: &mut Rows, level: usize) {
         let kept = self.count(level) - 1;
         self.divide(&self.rescale[level - 1], rows, kept, |_| kept);
     }
 
     /// Divides a polynomial with special rows by the special primes.
-    pub(super) fn lower(&self, rows: &mut Vec<u64>, level: usize) {
+    pub(super) fn lower(&self, rows: &mut Rows, level: usize) {
         let count = self.count(level);
         self.divide(&self.lower, rows, count, |i| self.table_of_row(count + i, count));
     }
 
     /// [`Context::lower`] and [`Context::rescale`] at once.
-    pub(super) fn lower_and_rescale(&self, rows: &mut Vec<u64>, level: usize) {
+    pub(super) fn lower_and_rescale(&self, rows: &mut Rows, level: usize) {
         let count = self.count(level);
         self.divide(&self.lower_and_rescale[level - 1], rows, count - 1, |i| self.table_of_row(count - 1 + i, count));
     }

@@ -6,6 +6,7 @@ use super::chain::{Chain, Shape};
 use super::cipher::Ciphertext;
 use super::context::Context;
 use super::keys::{EvaluationKeys, Rotation, Secret, SwitchKey};
+use super::memory::Rows;
 use crate::sample::Seed;
 use crate::wire::{Kind, Malformed, Reader, Writer};
 
@@ -15,13 +16,13 @@ fn write_rows(w: &mut Writer, rows: &[u64]) {
 }
 
 /// Reads `tables.len()` rows, and checks every residue.
-fn read_rows(c: &Context, r: &mut Reader, count: usize) -> Result<Vec<u64>, Malformed> {
+fn read_rows(c: &Context, r: &mut Reader, count: usize) -> Result<Rows, Malformed> {
     let rows = r.residues(count.checked_mul(c.size()).ok_or(Malformed)?)?;
     let valid = |(i, row): (usize, &[u64])| {
         let q = c.tables()[i].modulus().value();
         row.iter().all(|&x| x < q)
     };
-    if rows.par_chunks_exact(c.size()).enumerate().all(valid) { Ok(rows) } else { Err(Malformed) }
+    if rows.par_chunks_exact(c.size()).enumerate().all(valid) { Ok(Rows::copied(&rows)) } else { Err(Malformed) }
 }
 
 impl Shape {

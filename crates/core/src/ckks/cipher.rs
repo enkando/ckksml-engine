@@ -7,14 +7,15 @@ use zeroize::Zeroizing;
 
 use super::context::Context;
 use super::keys::{EvaluationKeys, Secret, SwitchKey, errors, small, uniform};
+use super::memory::Rows;
 use crate::sample::Seed;
 
 /// An encrypted vector: `c0 + c1 s` is the message times the scale of its level.
 #[derive(Clone)]
 pub struct Ciphertext {
     pub(super) level: usize,
-    pub(super) c0: Vec<u64>,
-    pub(super) c1: Vec<u64>,
+    pub(super) c0: Rows,
+    pub(super) c1: Rows,
     /// What generates `c1`, for a ciphertext that was just encrypted.
     pub(super) seed: Option<Seed>,
 }
@@ -29,7 +30,7 @@ impl Ciphertext {
 /// An encoded vector that is not secret.
 #[derive(Clone, Debug)]
 pub struct Plain {
-    pub(super) rows: Vec<u64>,
+    pub(super) rows: Rows,
     level: usize,
 }
 
@@ -98,7 +99,7 @@ impl Context {
     /// The slots of a ciphertext.
     pub fn decrypt(&self, secret: &Secret, x: &Ciphertext) -> Vec<f64> {
         let n = self.size();
-        let mut rows = Zeroizing::new(x.c0.clone());
+        let mut rows = Zeroizing::new(x.c0.to_vec());
         self.for_rows(&mut rows, |i, row| {
             let (m, at) = (self.tables()[i].modulus(), i * n..(i + 1) * n);
             for ((x, &c), &s) in row.iter_mut().zip(&x.c1[at.clone()]).zip(&secret.rows[at]) {
@@ -223,7 +224,7 @@ impl Context {
             let [c0, c1] = self.weighted_sum_with_vectors(terms, &numbers, level);
             return Ok(Ciphertext { level: level - 1, c0, c1, seed: None });
         }
-        let (mut c0, mut c1) = (vec![0; count * n], vec![0; count * n]);
+        let (mut c0, mut c1) = (Rows::unspecified(count * n), Rows::unspecified(count * n));
         self.for_row_pairs(&mut c0, &mut c1, |i, r0, r1| {
             let (m, wide) = (self.tables()[i].modulus(), self.wide(i));
             let numbers: Vec<u64> = numbers.iter().map(|&w| m.from_integer(w)).collect();
@@ -277,7 +278,7 @@ impl Context {
             let [c0, c1] = self.relinearize_with_vectors([d0, d1, d2], level, &keys.relinearization);
             return Ok(Ciphertext { level: level - 1, c0, c1, seed: None });
         }
-        let mut d = vec![0; 3 * count * n];
+        let mut d = Rows::unspecified(3 * count * n);
         let (d01, d2) = d.split_at_mut(2 * count * n);
         let (d0, d1) = d01.split_at_mut(count * n);
         self.for_row_pairs(d2, d0, |i, r2, r0| self.products_row(terms, i, r2, r0));
@@ -332,9 +333,9 @@ impl Context {
     }
 
     /// `P d t` under the new secret, over the primes of the level and the special ones, where `t` is the old secret.
-    fn switch(&self, d: &[u64], level: usize, key: &SwitchKey) -> [Vec<u64>; 2] {
+    fn switch(&self, d: &[u64], level: usize, key: &SwitchKey) -> [Rows; 2] {
         let (n, count) = (self.size(), self.count(level));
-        let mut coefficients = d.to_vec();
+        let mut coefficients = Rows::copied(d);
         self.for_rows(&mut coefficients, |i, row| self.tables()[i].inverse(row));
         let prepare = |digit: std::ops::Range<usize>| {
             let rows: Vec<&[u64]> = coefficients[digit.start * n..digit.end * n].chunks_exact(n).collect();
@@ -343,7 +344,7 @@ impl Context {
         };
         let digits: Vec<_> = self.digits(count).into_iter().map(prepare).collect();
         let total = count + self.chain().special.len();
-        let (mut c0, mut c1) = (vec![0; total * n], vec![0; total * n]);
+        let (mut c0, mut c1) = (Rows::unspecified(total * n), Rows::unspecified(total * n));
         self.for_row_pairs(&mut c0, &mut c1, |row, r0, r1| {
             let i = self.table_of_row(row, count);
             let (table, wide, at) = (&self.tables()[i], self.wide(i), i * n..(i + 1) * n);
@@ -387,7 +388,7 @@ impl Context {
             [s0, s1]
         };
         let n = self.size();
-        let (mut c0, mut c1) = (vec![0; s0.len()], vec![0; s0.len()]);
+        let (mut c0, mut c1) = (Rows::unspecified(s0.len()), Rows::unspecified(s0.len()));
         self.for_row_pairs(&mut c0, &mut c1, |i, r0, r1| {
             let (s0, s1) = (&s0[i * n..(i + 1) * n], &s1[i * n..(i + 1) * n]);
             for ((r0, r1), &j) in r0.iter_mut().zip(r1).zip(&rotation.order) {
@@ -505,7 +506,7 @@ mod tests {
                         Some(k) => c.rotate(&t.keys, &x, k).unwrap(),
                     };
                     let (a, b) = (compute(&t.c), compute(&integers));
-                    assert!(a.c0 == b.c0 && a.c1 == b.c1, "depth {depth}, level {level}, {step:?}");
+                    assert!(*a.c0 == *b.c0 && *a.c1 == *b.c1, "depth {depth}, level {level}, {step:?}");
                 }
             }
         }

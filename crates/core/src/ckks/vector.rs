@@ -13,6 +13,7 @@ use super::cipher::{Ciphertext, Weight};
 use super::context::{Context, Divider};
 use super::convert::{Converter, Prepare, convert};
 use super::keys::SwitchKey;
+use super::memory::Rows;
 use crate::ntt::{Vector, load};
 use crate::simd::{Factors, Kernel, LANES, Lanes, Prime, Sink, run};
 
@@ -20,7 +21,7 @@ use crate::simd::{Factors, Kernel, LANES, Lanes, Prime, Sink, run};
 struct Digit<'a> {
     rows: Range<usize>,
     converter: &'a Converter,
-    prepared: Vec<f64>,
+    prepared: Rows<f64>,
 }
 
 /// Rows added to a component after the division, times a factor for each prime.
@@ -37,7 +38,7 @@ impl Context {
     }
 
     /// `x` rotated before its slots are permuted: `x.c1` times the secret of the key, under the new one, plus `x.c0`.
-    pub(super) fn switch_with_vectors(&self, x: &Ciphertext, key: &SwitchKey) -> [Vec<u64>; 2] {
+    pub(super) fn switch_with_vectors(&self, x: &Ciphertext, key: &SwitchKey) -> [Rows; 2] {
         let count = self.count(x.level);
         let digits = self.decompose(&x.c1, count);
         let sums = |row: usize, buffer: &mut [f64], s: [&mut [f64]; 2]| {
@@ -47,7 +48,7 @@ impl Context {
     }
 
     /// `d[0] + d[1] s + d[2] s^2` as a ciphertext, divided by the prime of the level.
-    pub(super) fn relinearize_with_vectors(&self, d: [&[u64]; 3], level: usize, key: &SwitchKey) -> [Vec<u64>; 2] {
+    pub(super) fn relinearize_with_vectors(&self, d: [&[u64]; 3], level: usize, key: &SwitchKey) -> [Rows; 2] {
         let (n, count) = (self.size(), self.count(level));
         let (kept, digits) = (count - 1, self.decompose(d[2], count));
         let sums = |row: usize, buffer: &mut [f64], s: [&mut [f64]; 2]| {
@@ -73,16 +74,16 @@ impl Context {
         terms: &[(&Ciphertext, Weight)],
         numbers: &[i128],
         level: usize,
-    ) -> [Vec<u64>; 2] {
+    ) -> [Rows; 2] {
         let (n, count) = (self.size(), self.count(level));
         let sums = |i: usize, _: &mut [f64], s: [&mut [f64]; 2]| {
             let (at, m) = (i * n..(i + 1) * n, self.tables()[i].modulus());
             let mut rows = Vec::with_capacity(terms.len());
             for ((x, weight), &number) in terms.iter().zip(numbers) {
                 rows.push(WeightedRow {
-                    x: [Rows::new(&x.c0, &at), Rows::new(&x.c1, &at)],
+                    x: [Row::new(&x.c0, &at), Row::new(&x.c1, &at)],
                     number: m.from_integer(number),
-                    vector: if let Weight::Vector(w) = weight { Some(Rows::new(&w.rows, &at)) } else { None },
+                    vector: if let Weight::Vector(w) = weight { Some(Row::new(&w.rows, &at)) } else { None },
                 });
             }
             run(WeightedSum { q: self.vector(i).prime(), terms: &rows, s });
@@ -91,16 +92,16 @@ impl Context {
     }
 
     /// The sums of `x0 y0`, `x0 y1 + x1 y0` and `x1 y1` over the terms.
-    pub(super) fn products_with_vectors(&self, terms: &[(&Ciphertext, &Ciphertext)], count: usize) -> [Vec<u64>; 3] {
+    pub(super) fn products_with_vectors(&self, terms: &[(&Ciphertext, &Ciphertext)], count: usize) -> [Rows; 3] {
         let n = self.size();
-        let mut d = [(); 3].map(|()| vec![0; count * n]);
+        let mut d = [(); 3].map(|()| Rows::unspecified(count * n));
         let [d0, d1, d2] = &mut d;
         let rows = d0.par_chunks_exact_mut(n).zip(d1.par_chunks_exact_mut(n)).zip(d2.par_chunks_exact_mut(n));
         rows.enumerate().for_each(|(i, ((d0, d1), d2))| {
             let at = i * n..(i + 1) * n;
             let mut rows = Vec::with_capacity(terms.len());
             for (x, y) in terms {
-                rows.push([&x.c0, &x.c1, &y.c0, &y.c1].map(|rows| Rows::new(rows, &at)));
+                rows.push([&x.c0, &x.c1, &y.c0, &y.c1].map(|rows| Row::new(rows, &at)));
             }
             run(TensorProducts { q: self.vector(i).prime(), terms: &rows, out: [d0, d1, d2] });
         });
@@ -160,14 +161,14 @@ impl Context {
         count: usize,
         sums: impl Fn(usize, &mut [f64], [&mut [f64]; 2]) + Sync,
         extra: [Extra; 2],
-    ) -> [Vec<u64>; 2] {
+    ) -> [Rows; 2] {
         let (n, removed) = (self.size(), divider.converter.count());
-        let rows: Vec<[Vec<f64>; 2]> = (0..removed)
+        let rows: Vec<[Rows<f64>; 2]> = (0..removed)
             .into_par_iter()
             .map_init(
-                || vec![0.0; n],
+                || Rows::unspecified(n),
                 |buffer, k| {
-                    let (mut s0, mut s1) = (vec![0.0; n], vec![0.0; n]);
+                    let (mut s0, mut s1) = (Rows::zeros(n), Rows::zeros(n));
                     sums(kept + k, buffer, [&mut s0, &mut s1]);
                     [s0, s1]
                 },
@@ -179,10 +180,10 @@ impl Context {
                 self.table_of_row(kept + k, count)
             })
         };
-        let rest: [Vec<f64>; 2] = rayon::join(|| prepare(0), || prepare(1)).into();
-        let (mut c0, mut c1) = (vec![0; kept * n], vec![0; kept * n]);
+        let rest: [Rows<f64>; 2] = rayon::join(|| prepare(0), || prepare(1)).into();
+        let (mut c0, mut c1) = (Rows::unspecified(kept * n), Rows::unspecified(kept * n));
         c0.par_chunks_exact_mut(n).zip(c1.par_chunks_exact_mut(n)).enumerate().for_each_init(
-            || vec![0.0; 3 * n],
+            || Rows::unspecified(3 * n),
             |buffer, (i, (c0, c1))| {
                 let (buffer, s) = buffer.split_at_mut(n);
                 let (s0, s1) = s.split_at_mut(n);
@@ -214,11 +215,11 @@ impl Context {
         converter: &Converter,
         count: usize,
         fill: impl Fn(usize, &mut [f64]) -> usize + Sync,
-    ) -> Vec<f64> {
+    ) -> Rows<f64> {
         let n = self.size();
-        let mut rows = vec![0.0; (count + 1) * n];
+        let mut rows = Rows::unspecified((count + 1) * n);
         rows[..count * n].par_chunks_exact_mut(n).enumerate().for_each_init(
-            || vec![0.0; n],
+            || Rows::unspecified(n),
             |x, (k, out)| {
                 let table = fill(k, x);
                 run(Coefficients { table: self.vector(table), scale: converter.inverse(k), x, out });
@@ -231,9 +232,9 @@ impl Context {
 
 /// One row of a polynomial, by vectors.
 #[derive(Clone, Copy)]
-struct Rows<'a>(&'a [[u64; LANES]]);
+struct Row<'a>(&'a [[u64; LANES]]);
 
-impl<'a> Rows<'a> {
+impl<'a> Row<'a> {
     fn new(rows: &'a [u64], at: &Range<usize>) -> Self {
         Self(rows[at.clone()].as_chunks().0)
     }
@@ -248,9 +249,9 @@ impl<'a> Rows<'a> {
 const BLOCK: usize = 32;
 
 struct WeightedRow<'a> {
-    x: [Rows<'a>; 2],
+    x: [Row<'a>; 2],
     number: u64,
-    vector: Option<Rows<'a>>,
+    vector: Option<Row<'a>>,
 }
 
 /// `s` += the terms times their weights. Each product is at most 0.75 q in absolute value.
@@ -289,7 +290,7 @@ impl Kernel for WeightedSum<'_> {
 /// The three sums of products of two ciphertexts, for terms `[x0, x1, y0, y1]`.
 struct TensorProducts<'a> {
     q: Prime,
-    terms: &'a [[Rows<'a>; 4]],
+    terms: &'a [[Row<'a>; 4]],
     out: [&'a mut [u64]; 3],
 }
 

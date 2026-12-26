@@ -10,6 +10,7 @@ use rayon::prelude::*;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::context::Context;
+use super::memory::Rows;
 use crate::sample::Seed;
 
 /// Transformed ternary polynomial over every prime. Erased from memory when dropped.
@@ -50,8 +51,8 @@ pub(super) fn small(c: &Context, x: &[i64], count: usize) -> Vec<u64> {
 }
 
 /// Uniform rows for the first `count` tables. Row `i` is stream `first + i` of the seed.
-pub(super) fn uniform(c: &Context, seed: &Seed, first: u64, count: usize) -> Vec<u64> {
-    let mut out = vec![0; count * c.size()];
+pub(super) fn uniform(c: &Context, seed: &Seed, first: u64, count: usize) -> Rows {
+    let mut out = Rows::unspecified(count * c.size());
     c.for_rows(&mut out, |i, row| seed.sampler(first + i as u64).uniform(c.tables()[i].modulus(), row));
     out
 }
@@ -64,8 +65,8 @@ pub(super) fn errors(c: &Context, seed: &Seed, stream: u64) -> Zeroizing<Vec<i64
 
 /// One digit of a [`SwitchKey`]: transformed rows for every prime of the chain, then the special ones.
 pub(super) struct Part {
-    pub(super) b: Vec<u64>,
-    pub(super) a: Vec<u64>,
+    pub(super) b: Rows,
+    pub(super) a: Rows,
 }
 
 /// Turns something multiplied by one secret into something multiplied by another.
@@ -85,7 +86,8 @@ impl SwitchKey {
         let digits = c.digits(c.chain().primes.len());
         let part = |(j, digit): (usize, &std::ops::Range<usize>)| {
             let a = uniform(c, &seed, stream(j), c.tables().len());
-            let mut b = small(c, &errors(c, &noise, j as u64), c.tables().len());
+            // no longer secret once the masks are added
+            let mut b = Rows::copied(&Zeroizing::new(small(c, &errors(c, &noise, j as u64), c.tables().len())));
             let n = c.size();
             c.for_rows(&mut b, |i, row| {
                 let (m, at) = (c.tables()[i].modulus(), i * n..(i + 1) * n);
@@ -103,7 +105,7 @@ impl SwitchKey {
     }
 
     /// The key with these rows `b` and the rows `a` of `seed`.
-    pub(super) fn from_rows(c: &Context, seed: Seed, b: Vec<Vec<u64>>) -> Self {
+    pub(super) fn from_rows(c: &Context, seed: Seed, b: Vec<Rows>) -> Self {
         let part = |(j, b)| Part { b, a: uniform(c, &seed, stream(j), c.tables().len()) };
         Self { parts: b.into_par_iter().enumerate().map(part).collect(), seed }
     }

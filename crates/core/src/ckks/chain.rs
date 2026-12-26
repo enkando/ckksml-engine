@@ -121,7 +121,7 @@ impl Chain {
         security.max_modulus_bits(self.shape.n).is_some_and(|limit| self.modulus_bits() <= limit)
     }
 
-    /// The secure chain with the cheapest key switches, among the given rings. `None` as the security accepts any
+    /// The secure chain with the lowest estimated cost, among the given rings. `None` as the security accepts any
     /// modulus, for tests.
     pub fn choose(
         rings: &[usize],
@@ -136,7 +136,7 @@ impl Chain {
         for (&n, special) in rings.iter().flat_map(|n| (1..=64).map(move |special| (n, special))) {
             let shape = Shape { n, depth, scale_bits, base_bits, special };
             if limit(n).is_some_and(|limit| shape.least_modulus_bits() <= limit) && special <= shape.count() {
-                options.push((shape.key_switch_cost(), shape));
+                options.push((shape.cost(), shape));
             }
         }
         options.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -158,15 +158,22 @@ impl Shape {
         (bits - self.count() / 10 - 2) as u32
     }
 
-    /// Estimated work of a product at the top level, in word operations.
-    fn key_switch_cost(&self) -> f64 {
-        let (n, log_n) = (self.n as f64, f64::from(self.n.trailing_zeros()));
-        let (q, p) = (self.count() as f64, self.special as f64);
+    /// Estimated work of a program for each of its products, in word operations: a product at an average level, and
+    /// the encryptions, encodings and sums that come with it.
+    fn cost(&self) -> f64 {
+        /// Transforms of a ciphertext that take as long as the work around a product, measured on trees and networks.
+        const AROUND: f64 = 8.0;
+        let (n, log_n, p) = (self.n as f64, f64::from(self.n.trailing_zeros()), self.special as f64);
         let per_digit = (self.special as u32 * MAX_BITS / self.scale_bits).max(1);
-        let d = (q / f64::from(per_digit)).ceil();
-        // the transforms, then the conversions between primes and the products with the key
-        let transforms = q + d * (q + p) - q + 2.0 * (p + q);
-        n * (transforms * log_n + q * (q + p) + 2.0 * d * (q + p) + 2.0 * p * q)
+        let at = |level: usize| {
+            let q = (self.count() - self.depth + level) as f64;
+            let d = (q / f64::from(per_digit)).ceil();
+            // the transforms, then the conversions between primes and the products with the key
+            let transforms = d * (q + p) + 2.0 * (p + q) + AROUND * q;
+            transforms * log_n + q * (q + p) + 2.0 * d * (q + p) + 2.0 * p * q
+        };
+        let levels = self.depth.max(1);
+        n * (1..=levels).map(at).sum::<f64>() / levels as f64
     }
 }
 
@@ -211,6 +218,16 @@ mod tests {
         }
         assert!(Chain::choose(&[1 << 12], 5, 40, 60, Some(Security::Bits128)).is_none());
         assert!(Chain::choose(&[1 << 12], 5, 40, 60, None).is_some());
+    }
+
+    #[test]
+    fn small_rings_are_chosen_when_they_are_faster() {
+        let rings: Vec<usize> = (11..=17).map(|k| 1 << k).collect();
+        // the rings that were the fastest for a tree, a network and an encrypted label
+        for (depth, scale_bits, n) in [(9, 35, 1 << 14), (11, 45, 1 << 15), (21, 35, 1 << 15)] {
+            let c = Chain::choose(&rings, depth, scale_bits, 60, Some(Security::Bits128)).unwrap();
+            assert_eq!(c.shape.n, n, "depth {depth}");
+        }
     }
 
     #[test]

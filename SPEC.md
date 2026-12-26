@@ -6,7 +6,7 @@ a plan, and the design may change as measurements come in.
 ## Purpose
 
 `ckksml-engine` evaluates trained machine learning models on encrypted samples with the CKKS scheme (Cheon, Kim, Kim
-and Song, ASIACRYPT 2017). It is a backend of [ckksml](https://github.com/kanokobo/ckksml), next to OpenFHE,
+and Song, ASIACRYPT 2017). It is a backend of [ckksml](https://github.com/enkando/ckksml), next to OpenFHE,
 SEAL and Lattigo.
 
 Those libraries receive one operation at a time. The engine receives the whole model, so it can choose parameters, keys

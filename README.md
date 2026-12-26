@@ -13,15 +13,15 @@ instructions made for models: matrix products, distances, tree comparisons and a
 
 ## Use
 
-The engine is a backend of [ckksml](https://github.com/kanokobo/ckksml), next to OpenFHE, SEAL and Lattigo. ckksml
+The engine is a backend of [ckksml](https://github.com/enkando/ckksml), next to OpenFHE, SEAL and Lattigo. ckksml
 trains and compiles the models, with the interface of scikit-learn; the engine does the encrypted computation when a
 model asks for it by name. It runs linear models so far.
 
 There are no published packages yet. With Python 3.12 or newer and [Rust](https://rustup.rs) installed:
 
 ```bash
-pip install git+https://github.com/kanokobo/ckksml-engine
-pip install git+https://github.com/kanokobo/ckksml@engine
+pip install git+https://github.com/enkando/ckksml-engine
+pip install git+https://github.com/enkando/ckksml@engine
 ```
 
 ```python

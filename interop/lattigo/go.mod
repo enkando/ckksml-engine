@@ -1,4 +1,4 @@
-module github.com/kanokobo/ckksml-engine/interop/lattigo
+module github.com/enkando/ckksml-engine/interop/lattigo
 
 go 1.26.0
 

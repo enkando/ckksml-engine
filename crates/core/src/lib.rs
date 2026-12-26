@@ -1,3 +1,5 @@
 //! Encrypted prediction engine for machine learning models.
 //!
 //! The engine receives a whole model and plans its encrypted evaluation before anything is encrypted. See `SPEC.md`.
+
+pub mod modulus;

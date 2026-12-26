@@ -152,14 +152,15 @@ impl Vector {
     const MIN_SIZE: usize = 8 * LANES;
 
     fn blocks(roots: &[Factor], modulus: Modulus) -> Vec<Block> {
-        let (groups, q) = (roots.len() / 8, modulus.value() as f64);
+        let (groups, q) = (roots.len() / 8, Prime::new(modulus.value()));
         let block = |b: usize| {
             std::array::from_fn(|k| {
                 // factor k is number `k + 1 - width` of the `width` factors that a group has in its layer
                 let width = [1, 2, 2, 4, 4, 4, 4][k];
-                let w =
-                    std::array::from_fn(|i| roots[width * groups + width * (b * LANES + i) + k + 1 - width].w as f64);
-                (w, w.map(|w: f64| w / q))
+                let w = std::array::from_fn(|i| {
+                    q.centered(roots[width * groups + width * (b * LANES + i) + k + 1 - width].w)
+                });
+                (w, w.map(|w: f64| w / q.q))
             })
         };
         (0..groups / LANES).map(block).collect()

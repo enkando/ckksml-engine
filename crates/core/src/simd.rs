@@ -105,6 +105,15 @@ pub(crate) trait Lanes: Copy {
     fn minus_product(self, a: Self, b: Self) -> Self;
     fn round(self) -> Self;
     fn floor(self) -> Self;
+    /// `self * a` rounded to an integer, for products of at most `2^51` in absolute value.
+    #[inline(always)]
+    fn integer_product(self, a: Self) -> Self {
+        // the last bit of the sum counts units, so one rounding makes the integer
+        let shift = Self::splat(6_755_399_441_055_744.0); // 1.5 * 2^52
+        self.times_plus(a, shift).sub(shift)
+    }
+    /// `self * a + b`, rounded once.
+    fn times_plus(self, a: Self, b: Self) -> Self;
     /// `self + q` where `self` is negative, else `self`.
     fn add_if_negative(self, q: Self) -> Self;
     /// Value `j` of vector `i` of the result is value `i` of vector `j`.
@@ -113,7 +122,7 @@ pub(crate) trait Lanes: Copy {
     /// The value modulo `q` nearest to zero, or next to it.
     #[inline(always)]
     fn reduce(self, q: Prime<Self>) -> Self {
-        self.minus_product(self.times(q.inverse).round(), q.q)
+        self.minus_product(self.integer_product(q.inverse), q.q)
     }
 
     /// The value modulo `q` in `[0, q)`.
@@ -124,16 +133,17 @@ pub(crate) trait Lanes: Copy {
         x.add_if_negative(q.q).sub(q.q).add_if_negative(q.q)
     }
 
-    /// `self * w` modulo `q`, with `quotient = w / q`. For `|self| <= m 2^50` and `0 <= w < q`, with `m <= 8`, the
-    /// result is below `(1/2 + m/4) q` in absolute value.
+    /// `self * w` modulo `q`, with `quotient = w / q`. For `|self| <= m 2^50` and `|w| <= q / 2`, with `m <= 4`, the
+    /// result is below `(1/2 + m/8) q` in absolute value.
     #[inline(always)]
     fn mul_factor(self, (w, quotient): (Self, Self), q: Prime<Self>) -> Self {
         let high = self.times(w);
         let excess = high.minus_product(self, w);
-        high.minus_product(self.times(quotient).round(), q.q).sub(excess)
+        high.minus_product(self.integer_product(quotient), q.q).sub(excess)
     }
 
-    /// `self * o` modulo `q`, with the bounds of [`Lanes::mul_factor`].
+    /// `self * o` modulo `q`. For `|self| <= m 2^50` and `0 <= o < q`, with `m <= 8`, the result is below
+    /// `(1/2 + m/4) q` in absolute value.
     #[inline(always)]
     fn mul(self, o: Self, q: Prime<Self>) -> Self {
         let high = self.times(o);
@@ -159,10 +169,18 @@ impl Prime {
         Prime { q: L::splat(self.q), inverse: L::splat(self.inverse) }
     }
 
-    /// `w`, and its quotient by the prime.
+    /// The representative of `w` nearest to zero, for `w` in `[0, q)`.
+    #[inline(always)]
+    pub(crate) fn centered(self, w: u64) -> f64 {
+        let w = w as f64;
+        if 2.0 * w > self.q { w - self.q } else { w }
+    }
+
+    /// `w` as a factor, and its quotient by the prime.
     #[inline(always)]
     pub(crate) fn factor<L: Lanes>(self, w: u64) -> (L, L) {
-        (L::splat(w as f64), L::splat(w as f64 / self.q))
+        let w = self.centered(w);
+        (L::splat(w), L::splat(w / self.q))
     }
 }
 
@@ -175,7 +193,7 @@ pub(crate) struct Factors {
 
 impl Factors {
     pub(crate) fn new(w: impl Iterator<Item = u64>, q: Prime) -> Self {
-        let w: Vec<f64> = w.map(|w| w as f64).collect();
+        let w: Vec<f64> = w.map(|w| q.centered(w)).collect();
         Self { quotient: w.iter().map(|w| w / q.q).collect(), w }
     }
 
@@ -253,6 +271,11 @@ mod x86 {
         #[inline(always)]
         fn minus_product(self, a: Self, b: Self) -> Self {
             Self(unsafe { _mm512_fnmadd_pd(a.0, b.0, self.0) })
+        }
+
+        #[inline(always)]
+        fn times_plus(self, a: Self, b: Self) -> Self {
+            Self(unsafe { _mm512_fmadd_pd(self.0, a.0, b.0) })
         }
 
         #[inline(always)]
@@ -385,6 +408,11 @@ mod x86 {
         }
 
         #[inline(always)]
+        fn times_plus(self, a: Self, b: Self) -> Self {
+            halves!(_mm256_fmadd_pd; self, a, b)
+        }
+
+        #[inline(always)]
         fn round(self) -> Self {
             halves!(_mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>; self)
         }
@@ -447,6 +475,12 @@ mod arm {
 
     impl Lanes for Neon {
         #[inline(always)]
+        fn integer_product(self, a: Self) -> Self {
+            // the multiply-add would overwrite its constant, which costs a copy
+            self.times(a).round()
+        }
+
+        #[inline(always)]
         fn splat(x: f64) -> Self {
             let quarter = unsafe { vdupq_n_f64(x) };
             Self(quarter, quarter, quarter, quarter)
@@ -508,6 +542,11 @@ mod arm {
         #[inline(always)]
         fn minus_product(self, a: Self, b: Self) -> Self {
             quarters!(vfmsq_f64; self, a, b)
+        }
+
+        #[inline(always)]
+        fn times_plus(self, a: Self, b: Self) -> Self {
+            quarters!(vfmaq_f64; b, self, a)
         }
 
         #[inline(always)]

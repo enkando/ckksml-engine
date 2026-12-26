@@ -1,0 +1,68 @@
+# Design
+
+This document describes what the engine is meant to be. The last section lists what is implemented; everything else is
+a plan, and the design may change as measurements come in.
+
+## Purpose
+
+`ckksml-engine` evaluates trained machine learning models on encrypted samples with the CKKS scheme (Cheon, Kim, Kim
+and Song, ASIACRYPT 2017). It is planned as a backend of [ckksml](https://github.com/kanokobo/ckksml), next to OpenFHE,
+SEAL and Lattigo.
+
+Those libraries receive one operation at a time. The engine receives the whole model, so it can choose parameters, keys
+and the order of operations before anything is encrypted.
+
+## Instructions
+
+The public interface has no free-form "add" and "multiply". A model is a sequence of instructions, each with its own
+implementation:
+
+| Instruction | Used by |
+|---|---|
+| matrix product with public weights | linear models, neural networks |
+| squared distance | kernel models, nearest neighbours |
+| comparison of encrypted bits | trees, forests |
+| product of conditions | trees, forests |
+| polynomial activation | networks, kernels, probabilities |
+| aggregation over blocks | trees, networks, kernels |
+| largest value | encrypted labels |
+
+Inside an instruction, sums are taken before the expensive steps (relinearization and rescaling) whenever the result is
+the same.
+
+## Scheme
+
+- Ring `Z[X] / (X^n + 1)`, with `n` from 2^12 to 2^17.
+- Residue number system with primes of at most 50 bits, which suits the vector units of x86-64 and ARM processors.
+- Uniform ternary secret and discrete Gaussian errors with standard deviation 3.19.
+- The size of the modulus for each `n` is bounded for at least 128 bits of classical security. Parameters above the
+  bound are refused.
+- Fresh ciphertexts are encrypted with the secret key, and their random part is sent as a 32-byte seed.
+- Each model asks only for the evaluation keys it uses. A model that only computes weighted sums needs none.
+
+## Threat model
+
+- The server follows the protocol but may study everything it receives. It never holds the secret key.
+- Decrypted CKKS results carry an error that depends on the secret key (Li and Micciancio, EUROCRYPT 2021). Results that
+  leave the client need additional noise before they are shared.
+- The result reveals information about the model to the client. The engine does not hide the model from repeated queries.
+- Arithmetic on secret values has no branches or memory accesses that depend on them.
+
+## Correctness
+
+- Every transform and sampler is compared with a direct, slow computation.
+- Ciphertexts will be exchanged with Lattigo and OpenFHE and decrypted by the other side.
+- Each model must give the same predictions as its simulation in ckksml.
+- Vector implementations must give the same bits as the portable one.
+
+## Status
+
+Experimental, with no external review.
+
+| Part | State |
+|---|---|
+| Arithmetic modulo word-sized primes | implemented |
+| Negacyclic number-theoretic transform | implemented |
+| Sampling, encoding, keys, encryption | planned |
+| Logistic regression from end to end | planned |
+| Kernel models, forests, networks, nearest neighbours | planned |

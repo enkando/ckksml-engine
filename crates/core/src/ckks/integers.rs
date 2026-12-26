@@ -125,7 +125,7 @@ mod tests {
     #[test]
     fn vectors_and_integers_agree() {
         for scale_bits in [30, 50] {
-            let shape = Shape { n: 1 << 10, depth: 3, scale_bits, base_bits: 60, special: 2 };
+            let shape = Shape { n: 1 << 10, depth: 3, scale_bits, base_bits: 60, special: 2, special_bits: 50 };
             let c = Context::new(shape).unwrap();
             let mut slow = Context::from_chain(c.chain().clone());
             slow.without_vectors();

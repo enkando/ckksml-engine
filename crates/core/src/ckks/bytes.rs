@@ -29,7 +29,8 @@ impl Shape {
     /// The bytes to send. They are public.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::new(Kind::Shape);
-        let numbers = [self.n, self.depth, self.scale_bits as usize, self.base_bits as usize, self.special];
+        let sizes = [self.scale_bits, self.base_bits, self.special_bits].map(|bits| bits as usize);
+        let numbers = [self.n, self.depth, sizes[0], sizes[1], self.special, sizes[2]];
         numbers.into_iter().for_each(|x| {
             w.number(x);
         });
@@ -40,9 +41,11 @@ impl Shape {
     pub fn from_bytes(data: &[u8]) -> Result<Self, Malformed> {
         let mut r = Reader::new(data, Kind::Shape)?;
         let mut small = || r.number().and_then(|x| u32::try_from(x).map_err(|_| Malformed));
-        let [n, depth, scale_bits, base_bits, special] = [small()?, small()?, small()?, small()?, small()?];
+        let [n, depth, scale_bits, base_bits] = [small()?, small()?, small()?, small()?];
+        let [special, special_bits] = [small()?, small()?];
         r.finish()?;
-        let shape = Self { n: n as usize, depth: depth as usize, scale_bits, base_bits, special: special as usize };
+        let (n, depth, special) = (n as usize, depth as usize, special as usize);
+        let shape = Self { n, depth, scale_bits, base_bits, special, special_bits };
         Chain::new(shape).map(|_| shape).ok_or(Malformed)
     }
 }
@@ -160,7 +163,7 @@ mod tests {
 
     #[test]
     fn everything_survives_the_bytes() {
-        let shape = Shape { n: 1 << 10, depth: 2, scale_bits: 40, base_bits: 60, special: 2 };
+        let shape = Shape { n: 1 << 10, depth: 2, scale_bits: 40, base_bits: 60, special: 2, special_bits: 50 };
         assert_eq!(Shape::from_bytes(&shape.to_bytes()), Ok(shape));
         let c = Context::new(shape).unwrap();
         let s = Secret::from_bytes(&c, &Secret::random(&c).to_bytes()).unwrap();
@@ -181,7 +184,9 @@ mod tests {
 
     #[test]
     fn damaged_bytes_are_refused() {
-        let c = Context::new(Shape { n: 1 << 10, depth: 1, scale_bits: 40, base_bits: 60, special: 1 }).unwrap();
+        let c =
+            Context::new(Shape { n: 1 << 10, depth: 1, scale_bits: 40, base_bits: 60, special: 1, special_bits: 50 })
+                .unwrap();
         let s = Secret::random(&c);
         let ciphertext = c.encrypt(&s, &[1.0]).to_bytes();
         let keys = EvaluationKeys::new(&c, &s, &[1]).to_bytes();

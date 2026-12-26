@@ -24,6 +24,8 @@ pub struct Shape {
     pub base_bits: u32,
     /// Primes that only the evaluation keys use.
     pub special: usize,
+    /// Bits of each of these primes.
+    pub special_bits: u32,
 }
 
 /// The primes and scales of a [`Shape`].
@@ -50,12 +52,13 @@ fn log2(primes: &[u64]) -> f64 {
 impl Chain {
     /// The chain of `shape`, or `None` when the ring does not have enough primes of the requested sizes.
     pub fn new(shape: Shape) -> Option<Self> {
-        let Shape { n, depth, scale_bits, base_bits, special } = shape;
+        let Shape { n, depth, scale_bits, base_bits, special, special_bits } = shape;
         let valid = n.is_power_of_two()
             && (1 << 10..=1 << 17).contains(&n)
             && SCALE_BITS.contains(&scale_bits)
             && (scale_bits + 1..=2 * MAX_BITS).contains(&base_bits)
             && (1..=64).contains(&special)
+            && SCALE_BITS.contains(&special_bits)
             && depth <= 128;
         if !valid {
             return None;
@@ -69,7 +72,7 @@ impl Chain {
             used.push(q);
             Some(q)
         };
-        let special: Vec<u64> = (0..special).map(|_| below(MAX_BITS, &mut used)).collect::<Option<_>>()?;
+        let special: Vec<u64> = (0..special).map(|_| below(special_bits, &mut used)).collect::<Option<_>>()?;
         let base: Vec<u64> = if base_bits <= MAX_BITS {
             vec![below(base_bits, &mut used)?]
         } else {
@@ -101,6 +104,9 @@ impl Chain {
         let (mut digits, mut size) = (Vec::new(), 0.0);
         for (i, &q) in primes.iter().enumerate() {
             let bits = log2(&[q]);
+            if bits > capacity {
+                return None;
+            }
             if i > 0 && size + bits > capacity {
                 digits.push(i);
                 size = 0.0;
@@ -134,10 +140,12 @@ impl Chain {
         // sizes are estimated first: finding primes is much slower
         let mut options = Vec::new();
         for (&n, special) in rings.iter().flat_map(|n| (1..=64).map(move |special| (n, special))) {
-            let shape = Shape { n, depth, scale_bits, base_bits, special };
-            if limit(n).is_some_and(|limit| shape.least_modulus_bits() <= limit) && special <= shape.count() {
-                options.push((shape.cost(), shape));
-            }
+            // special primes as large as the security allows: the estimate can be a few bits too low
+            let shape = |special_bits| Shape { n, depth, scale_bits, base_bits, special, special_bits };
+            let secure = |s: &Shape| limit(n).is_some_and(|limit| s.least_modulus_bits() <= limit);
+            let sizes = SCALE_BITS.rev().map(shape).filter(secure).take(4);
+            let useful = sizes.filter(|s| special <= s.count() && s.primes_per_digit() > 0);
+            options.extend(useful.map(|s| (s.cost(), s)));
         }
         options.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut chains = options.into_iter().filter_map(|(_, shape)| Self::new(shape));
@@ -153,9 +161,15 @@ impl Shape {
 
     /// A lower bound on [`Chain::modulus_bits`].
     fn least_modulus_bits(&self) -> u32 {
-        let bits = self.base_bits as usize + self.depth * self.scale_bits as usize + self.special * MAX_BITS as usize;
+        let bits =
+            self.base_bits as usize + self.depth * self.scale_bits as usize + self.special * self.special_bits as usize;
         // primes are at most a few percent below their nominal size, less than a tenth of a bit
         (bits - self.count() / 10 - 2) as u32
+    }
+
+    /// Primes of levels that fit in a digit of key switching.
+    fn primes_per_digit(&self) -> u32 {
+        self.special as u32 * self.special_bits / self.scale_bits
     }
 
     /// Estimated work of a program for each of its products, in word operations: a product at an average level, and
@@ -164,7 +178,7 @@ impl Shape {
         /// Transforms of a ciphertext that take as long as the work around a product, measured on trees and networks.
         const AROUND: f64 = 8.0;
         let (n, log_n, p) = (self.n as f64, f64::from(self.n.trailing_zeros()), self.special as f64);
-        let per_digit = (self.special as u32 * MAX_BITS / self.scale_bits).max(1);
+        let per_digit = self.primes_per_digit().max(1);
         let at = |level: usize| {
             let q = (self.count() - self.depth + level) as f64;
             let d = (q / f64::from(per_digit)).ceil();
@@ -184,7 +198,7 @@ mod tests {
     #[test]
     fn primes_are_distinct_and_scales_stay_close() {
         for (n, depth, scale_bits) in [(1 << 12, 3, 30), (1 << 14, 9, 40), (1 << 15, 14, 50), (1 << 17, 40, 40)] {
-            let c = Chain::new(Shape { n, depth, scale_bits, base_bits: 60, special: 3 }).unwrap();
+            let c = Chain::new(Shape { n, depth, scale_bits, base_bits: 60, special: 3, special_bits: 50 }).unwrap();
             let mut all = [c.primes.clone(), c.special.clone()].concat();
             assert!(all.iter().all(|&q| is_prime(q) && q % (2 * n as u64) == 1 && q >> MAX_BITS == 0));
             all.sort_unstable();
@@ -201,12 +215,24 @@ mod tests {
 
     #[test]
     fn digits_cover_the_primes_and_fit_the_special_modulus() {
-        let c = Chain::new(Shape { n: 1 << 15, depth: 12, scale_bits: 40, base_bits: 60, special: 4 }).unwrap();
-        assert_eq!(c.digits.last(), Some(&c.primes.len()));
-        let starts = std::iter::once(0).chain(c.digits.iter().copied());
-        for (start, &end) in starts.zip(&c.digits) {
-            assert!(end > start && log2(&c.primes[start..end]) <= log2(&c.special) + 0.5);
+        for (special, special_bits) in [(4, 50), (2, 43), (1, 41)] {
+            let shape = Shape { n: 1 << 15, depth: 12, scale_bits: 40, base_bits: 60, special, special_bits };
+            let c = Chain::new(shape).unwrap();
+            assert_eq!(c.digits.last(), Some(&c.primes.len()));
+            assert!(c.special.iter().all(|&q| q >> (special_bits - 1) == 1));
+            let starts = std::iter::once(0).chain(c.digits.iter().copied());
+            for (start, &end) in starts.zip(&c.digits) {
+                assert!(end > start && log2(&c.primes[start..end]) <= log2(&c.special) + 0.5);
+            }
         }
+    }
+
+    #[test]
+    fn special_primes_use_the_bits_that_are_left() {
+        // one special prime of 50 bits leaves room for no other: two smaller ones halve the digits
+        let c = Chain::choose(&[1 << 15], 21, 35, 60, Some(Security::Bits128)).unwrap();
+        assert_eq!(c.shape.special, 2);
+        assert!(c.shape.special_bits < 50 && c.digits.len() <= 12, "{:?}", c.shape);
     }
 
     #[test]
@@ -232,7 +258,7 @@ mod tests {
 
     #[test]
     fn impossible_shapes_are_refused() {
-        let good = Shape { n: 1 << 12, depth: 2, scale_bits: 40, base_bits: 60, special: 1 };
+        let good = Shape { n: 1 << 12, depth: 2, scale_bits: 40, base_bits: 60, special: 1, special_bits: 50 };
         assert!(Chain::new(good).is_some());
         for bad in [
             Shape { n: 3000, ..good },
@@ -240,6 +266,8 @@ mod tests {
             Shape { scale_bits: 51, ..good },
             Shape { base_bits: 40, ..good },
             Shape { special: 0, ..good },
+            Shape { special_bits: 51, ..good },
+            Shape { special_bits: 35, ..good },
             Shape { depth: 1000, ..good },
         ] {
             assert!(Chain::new(bad).is_none(), "{bad:?}");

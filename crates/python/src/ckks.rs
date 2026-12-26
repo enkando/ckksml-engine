@@ -57,7 +57,7 @@ fn refuse(error: ckks::Error) -> PyErr {
     PyRuntimeError::new_err(error.to_string())
 }
 
-/// The parameters with the cheapest products among `rings`, as `(n, special)`, or `None` when no ring is secure.
+/// The parameters with the cheapest products among `rings`, as `(n, special, special_bits)`, or `None` when no ring is secure.
 ///
 /// `security=None` skips the check of the security, for tests only.
 #[pyfunction]
@@ -69,10 +69,10 @@ fn choose(
     scale_bits: u32,
     base_bits: u32,
     security: Option<u32>,
-) -> PyResult<Option<(usize, usize)>> {
+) -> PyResult<Option<(usize, usize, u32)>> {
     let security = security_level(security)?;
     let chain = py.detach(|| ckks::Chain::choose(&rings, depth, scale_bits, base_bits, security));
-    Ok(chain.map(|c| (c.shape.n, c.shape.special)))
+    Ok(chain.map(|c| (c.shape.n, c.shape.special, c.shape.special_bits)))
 }
 
 /// Primes, scales and tables of a computation. Holds no key.
@@ -159,8 +159,16 @@ fn slots<'a>(c: &ckks::Context, x: &'a PyReadonlyArray1<f64>) -> PyResult<&'a [f
 #[pymethods]
 impl Context {
     #[new]
-    fn new(py: Python, n: usize, depth: usize, scale_bits: u32, base_bits: u32, special: usize) -> PyResult<Self> {
-        let shape = ckks::Shape { n, depth, scale_bits, base_bits, special };
+    fn new(
+        py: Python,
+        n: usize,
+        depth: usize,
+        scale_bits: u32,
+        base_bits: u32,
+        special: usize,
+        special_bits: u32,
+    ) -> PyResult<Self> {
+        let shape = ckks::Shape { n, depth, scale_bits, base_bits, special, special_bits };
         let context = run(py, || ckks::Context::new(shape));
         context.map(Self).ok_or_else(|| PyValueError::new_err("no primes for these parameters"))
     }

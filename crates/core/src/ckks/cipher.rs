@@ -455,8 +455,8 @@ mod tests {
         y: Vec<f64>,
     }
 
-    fn setup(depth: usize, scale_bits: u32, special: usize) -> Setup {
-        let c = Context::new(Shape { n: 1 << 11, depth, scale_bits, base_bits: 60, special }).unwrap();
+    fn setup(depth: usize, scale_bits: u32, (special, special_bits): (usize, u32)) -> Setup {
+        let c = Context::new(Shape { n: 1 << 11, depth, scale_bits, base_bits: 60, special, special_bits }).unwrap();
         let s = Secret::random(&c);
         let keys = EvaluationKeys::new(&c, &s, &[1, 5, 1023]);
         let x = (0..c.slots()).map(|i| (i as f64 * 0.37).sin()).collect();
@@ -473,7 +473,7 @@ mod tests {
 
     #[test]
     fn additions_and_constants() {
-        let t = setup(3, 40, 1);
+        let t = setup(3, 40, (1, 50));
         let (x, y) = (t.c.encrypt(&t.s, &t.x), t.c.encrypt(&t.s, &t.y));
         check(&t, &x, 1e-8, |i| t.x[i]);
         check(&t, &t.c.add(&x, &y).unwrap(), 1e-8, |i| t.x[i] + t.y[i]);
@@ -487,7 +487,9 @@ mod tests {
 
     #[test]
     fn products_down_to_the_last_level() {
-        for (depth, scale_bits, special) in [(1, 45, 1), (5, 40, 1), (5, 40, 2), (6, 50, 3), (6, 35, 5)] {
+        for (depth, scale_bits, special) in
+            [(1, 45, (1, 50)), (5, 40, (1, 41)), (5, 40, (2, 50)), (6, 50, (3, 50)), (6, 35, (2, 43)), (6, 35, (5, 50))]
+        {
             let t = setup(depth, scale_bits, special);
             let (mut x, y) = (t.c.encrypt(&t.s, &t.x), t.c.encrypt(&t.s, &t.y));
             for k in 1..=depth {
@@ -503,7 +505,7 @@ mod tests {
 
     #[test]
     fn sums_mix_levels() {
-        let t = setup(4, 40, 2);
+        let t = setup(4, 40, (2, 50));
         let (x, y) = (t.c.encrypt(&t.s, &t.x), t.c.encrypt(&t.s, &t.y));
         let square = t.c.sum_of_products(&t.keys, &[(&x, &x)]).unwrap();
         let sum = t.c.sum_of_products(&t.keys, &[(&x, &y), (&square, &x), (&y, &y)]).unwrap();
@@ -525,7 +527,7 @@ mod tests {
 
     #[test]
     fn rotations_at_every_level() {
-        let t = setup(3, 40, 2);
+        let t = setup(3, 40, (2, 50));
         let mut x = t.c.encrypt(&t.s, &t.x);
         for level in (0..=3).rev() {
             for k in [0, 1, 5, 1023] {
@@ -540,7 +542,7 @@ mod tests {
 
     #[test]
     fn vectors_and_integers_agree() {
-        for (depth, scale_bits, special) in [(3, 40, 1), (5, 50, 2), (9, 35, 4)] {
+        for (depth, scale_bits, special) in [(3, 40, (1, 50)), (5, 50, (2, 50)), (9, 35, (4, 50)), (9, 35, (2, 36))] {
             let t = setup(depth, scale_bits, special);
             let mut integers = Context::from_chain(t.c.chain().clone());
             integers.without_vectors();
@@ -567,7 +569,7 @@ mod tests {
 
     #[test]
     fn another_key_decrypts_nothing() {
-        let t = setup(1, 40, 1);
+        let t = setup(1, 40, (1, 50));
         let other = t.c.decrypt(&Secret::random(&t.c), &t.c.encrypt(&t.s, &t.x));
         assert!(other.iter().zip(&t.x).filter(|(a, b)| (*a - *b).abs() < 1.0).count() < 20);
     }

@@ -47,8 +47,8 @@ conditions and activations.
   of the level, and each prime is the one nearest to the scale. So additions need no correction, and the difference of
   scale of a term from a higher level goes into its weight.
 - Key switching is hybrid: the primes are split into digits, and the evaluation keys have extra special primes, whose
-  product is at least that of each digit. The plan tries the numbers of special primes and rings that are secure, and
-  keeps the one with the lowest estimated cost.
+  product is at least that of each digit. The plan tries every ring and number of special primes, with special primes as
+  large as the security level allows, and keeps the one with the lowest estimated cost.
 - The division by the special primes and the one by the prime of the level are done at once, with one rounding.
 - Changes of basis take the representative nearest to zero, with a floating-point estimate of the quotient (Halevi,
   Polyakov and Shoup, CT-RSA 2019).

@@ -10,7 +10,7 @@ RINGS = [1 << k for k in range(12, 18)]
 
 @pytest.fixture(scope="module")
 def setup():
-    context = ckks.Context(1 << 12, 3, 40, 60, 2)
+    context = ckks.Context(1 << 12, 3, 40, 60, 2, 50)
     secret = context.secret_key()
     return context, secret, context.evaluation_keys(secret, [1, 7])
 
@@ -18,7 +18,7 @@ def setup():
 def test_a_client_and_a_server_that_share_only_bytes(setup):
     context, secret, keys = setup
     x = np.random.default_rng(0).uniform(-1, 1, context.slots)
-    server = ckks.Context(1 << 12, 3, 40, 60, 2)
+    server = ckks.Context(1 << 12, 3, 40, 60, 2, 50)
     received = server.load_ciphertext(context.encrypt(secret, x).to_bytes())
     server_keys = server.load_evaluation_keys(keys.to_bytes())
     square = server.sum_of_products(server_keys, [(received, received)])
@@ -72,12 +72,12 @@ def test_errors(setup):
     with pytest.raises(ValueError, match="at least one"):
         context.sum_of_products(keys, [])
     with pytest.raises(ValueError, match="no primes"):
-        ckks.Context(1 << 12, 3, 60, 61, 2)
+        ckks.Context(1 << 12, 3, 60, 61, 2, 50)
 
 
 def test_parameters_are_secure():
-    n, special = ckks.choose(RINGS, 8, 40, 60, 128)
-    assert ckks.Context(n, 8, 40, 60, special).modulus_bits <= {1 << 14: 438, 1 << 15: 881}[n]
+    n, *special = ckks.choose(RINGS, 8, 40, 60, 128)
+    assert ckks.Context(n, 8, 40, 60, *special).modulus_bits <= {1 << 14: 438, 1 << 15: 881}[n]
     assert ckks.choose([1 << 12], 8, 40, 60, 128) is None
     assert ckks.choose([1 << 12], 8, 40, 60, None) is not None
 

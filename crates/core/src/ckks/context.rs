@@ -282,7 +282,8 @@ mod tests {
     use super::*;
 
     fn context() -> Context {
-        Context::new(Shape { n: 1 << 10, depth: 4, scale_bits: 40, base_bits: 60, special: 2 }).unwrap()
+        Context::new(Shape { n: 1 << 10, depth: 4, scale_bits: 40, base_bits: 60, special: 2, special_bits: 50 })
+            .unwrap()
     }
 
     #[test]

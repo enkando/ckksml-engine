@@ -9,36 +9,59 @@ a plan, and the design may change as measurements come in.
 and Song, ASIACRYPT 2017). It is a backend of [ckksml](https://github.com/enkando/ckksml), next to OpenFHE,
 SEAL and Lattigo.
 
-Those libraries receive one operation at a time. The engine receives the whole model, so it can choose parameters, keys
-and the order of operations before anything is encrypted.
+Those libraries receive one operation at a time. The engine is made for programs that are known before they run, so it
+can choose parameters, keys and the order of operations before anything is encrypted.
 
-## Instructions
+## Two levels
 
-The public interface has no free-form "add" and "multiply". A model is a sequence of instructions, each with its own
-implementation:
+A linear model that returns scores is one instruction: the engine plans it, encrypts for it and evaluates it as a whole
+(see "Linear models").
 
-| Instruction | Used by |
+Every other model is a program of ckksml on ciphertexts with slots. Its operations are not those of a general library:
+
+| Operation | Cost |
 |---|---|
-| matrix product with public weights | linear models, neural networks |
-| squared distance | kernel models, nearest neighbours |
-| comparison of encrypted bits | trees, forests |
-| product of conditions | trees, forests |
-| polynomial activation | networks, kernels, probabilities |
-| aggregation over blocks | trees, networks, kernels |
-| largest value | encrypted labels |
+| sum of products of ciphertexts and of ciphertexts with public weights | one relinearization and one division, whatever its length |
+| weighted sum | one division; the terms may come from any higher level |
+| rotation | one key switch |
 
-Inside an instruction, sums are taken before the expensive steps (relinearization and rescaling) whenever the result is
-the same.
+The backend in ckksml does not compute a product or a sum when the program asks for it. It collects the terms until
+another operation needs the value, and then asks the engine for the whole sum.
+
+The plan is to turn more parts of the models into instructions: distances, comparisons of encrypted bits, products of
+conditions and activations.
 
 ## Scheme
 
-- Ring `Z[X] / (X^n + 1)`, with `n` from 2^11 to 2^17.
+- Ring `Z[X] / (X^n + 1)`, with `n` from 2^11 to 2^17 for linear models and from 2^12 to 2^17 for the others.
 - Residue number system with primes of at most 50 bits, which suits the vector units of x86-64 and ARM processors.
 - Uniform ternary secret and discrete Gaussian errors with standard deviation 3.19.
 - The size of the modulus for each `n` is bounded for at least 128 bits of classical security. Parameters above the
   bound are refused.
 - Fresh ciphertexts are encrypted with the secret key. Their random part comes from one 32-byte seed for each request.
-- Each model asks only for the evaluation keys it uses. A model that only computes weighted sums needs none.
+- Each model asks only for the evaluation keys it uses. A linear model that returns scores needs none.
+
+## Levels and key switching
+
+- Every ciphertext of a level has exactly the scale of that level. The scale below is `scale^2 / q`, with `q` the prime
+  of the level, and each prime is the one nearest to the scale. So additions need no correction, and the difference of
+  scale of a term from a higher level goes into its weight.
+- Key switching is hybrid: the primes are split into digits, and the evaluation keys have extra special primes, whose
+  product is at least that of each digit. The plan tries the numbers of special primes and rings that are secure, and
+  keeps the one with the lowest estimated cost.
+- The division by the special primes and the one by the prime of the level are done at once, with one rounding.
+- Changes of basis take the representative nearest to zero, with a floating-point estimate of the quotient (Halevi,
+  Polyakov and Shoup, CT-RSA 2019).
+
+## Vectors
+
+Residues are integers of at most 50 bits, so a double holds them exactly, and a fused multiply-add gives both halves of
+a product. The transforms, key switching, sums and encryption are written once over a vector of eight doubles, and
+compiled for AVX-512, AVX2 and NEON. A processor with none of them uses integers. The results have the same bits in
+every case.
+
+Work is ordered by rows of the result: each row is converted, transformed, multiplied and divided without leaving the
+cache of one core.
 
 ## Linear models
 
@@ -81,7 +104,8 @@ Every implementation must agree on these choices:
   leave the client need additional noise before they are shared.
 - The result reveals information about the model to the client. The engine does not hide the model from repeated
   queries.
-- Arithmetic on secret values has no branches or memory accesses that depend on them.
+- Arithmetic on secret values has no branches or memory accesses that depend on them. Memory that held a secret, a
+  message or an error is erased.
 
 ## Correctness
 
@@ -97,13 +121,15 @@ Experimental, with no external review.
 
 | Part | State |
 |---|---|
-| Arithmetic modulo word-sized primes | implemented |
+| Arithmetic modulo word-sized primes, with vectors | implemented |
 | Negacyclic number-theoretic transform | implemented |
 | Sampling, secret keys, modulus limits | implemented |
 | Linear models: planning, encryption, evaluation, decryption | implemented |
-| Serialization of keys, models, requests and responses | implemented |
-| Python package for linear models | implemented |
-| Use from ckksml, for linear models | implemented, on the `engine` branch of ckksml |
+| Products, weighted sums, rotations and their evaluation keys | implemented |
+| Serialization of keys, models, ciphertexts, requests and responses | implemented |
+| Python package | implemented |
+| Use from ckksml, for every model without bootstrapping | implemented, on the `engine` branch of ckksml |
 | Exchange of ciphertexts with Lattigo, for linear models | implemented |
-| Products of ciphertexts, evaluation keys, rotations | planned |
-| Kernel models, forests, networks, nearest neighbours | planned |
+| Exchange of ciphertexts with Lattigo, for the other models | planned |
+| Instructions for distances, comparisons, conditions and activations | planned |
+| Bootstrapping | planned |

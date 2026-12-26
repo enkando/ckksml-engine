@@ -1,6 +1,7 @@
 //! Encrypted prediction engine for machine learning models.
 //!
-//! The engine receives a whole model and plans its encrypted evaluation before anything is encrypted. See `SPEC.md`.
+//! [`linear`] evaluates a whole linear model as one instruction. [`ckks`] has the operations that the programs of the
+//! other models are made of. See `SPEC.md`.
 
 pub mod ckks;
 pub mod linear;

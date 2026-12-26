@@ -4,8 +4,8 @@ Encrypted prediction engine for the machine learning models of [ckksml](https://
 encrypts its samples, a server computes the predictions of its model without decrypting them, and only the client can
 read the result.
 
-It is not a general homomorphic encryption library. It receives a whole model, plans the computation, and runs
-instructions made for models: matrix products, distances, tree comparisons and activations.
+It is not a general homomorphic encryption library. Its operations are the ones that models are made of: a linear model
+is one instruction, and in the other models a whole sum of products has the cost of a single product.
 
 **Experimental.** The cryptography has had no external review. Do not use it to protect real data.
 
@@ -15,9 +15,10 @@ instructions made for models: matrix products, distances, tree comparisons and a
 
 The engine is a backend of [ckksml](https://github.com/enkando/ckksml), next to OpenFHE, SEAL and Lattigo. ckksml
 trains and compiles the models, with the interface of scikit-learn; the engine does the encrypted computation when a
-model asks for it by name. It runs linear models so far.
+model asks for it by name. It runs every model of ckksml, except those that need bootstrapping.
 
-There are no published packages yet. With Python 3.12 or newer and [Rust](https://rustup.rs) installed:
+It runs on Linux, Windows and macOS, on x86-64 and ARM processors, and uses AVX-512, AVX2 or NEON when the processor has
+them. There are no published packages yet. With Python 3.12 or newer and [Rust](https://rustup.rs) installed:
 
 ```bash
 pip install git+https://github.com/enkando/ckksml-engine
@@ -38,6 +39,11 @@ model.fit(X, y).compile(X)
 
 model.predict(X[:5], fhe="execute")     # encrypts, computes without decrypting, and decrypts the result
 ```
+
+## Benchmark
+
+`benchmarks/models.py` times the same models on the engine and on the other backends of ckksml. The `benchmark` workflow
+runs it on the machines of GitHub.
 
 ## License
 

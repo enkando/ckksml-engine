@@ -101,8 +101,6 @@ pub(crate) trait Lanes: Copy {
     fn sub(self, o: Self) -> Self;
     /// The rounded product.
     fn times(self, o: Self) -> Self;
-    /// `self * a - b`, rounded once.
-    fn times_minus(self, a: Self, b: Self) -> Self;
     /// `self - a * b`, rounded once.
     fn minus_product(self, a: Self, b: Self) -> Self;
     fn round(self) -> Self;
@@ -131,16 +129,16 @@ pub(crate) trait Lanes: Copy {
     #[inline(always)]
     fn mul_factor(self, (w, quotient): (Self, Self), q: Prime<Self>) -> Self {
         let high = self.times(w);
-        let low = self.times_minus(w, high);
-        high.minus_product(self.times(quotient).round(), q.q).add(low)
+        let excess = high.minus_product(self, w);
+        high.minus_product(self.times(quotient).round(), q.q).sub(excess)
     }
 
     /// `self * o` modulo `q`, with the bounds of [`Lanes::mul_factor`].
     #[inline(always)]
     fn mul(self, o: Self, q: Prime<Self>) -> Self {
         let high = self.times(o);
-        let low = self.times_minus(o, high);
-        high.minus_product(high.times(q.inverse).round(), q.q).add(low)
+        let excess = high.minus_product(self, o);
+        high.minus_product(high.times(q.inverse).round(), q.q).sub(excess)
     }
 }
 
@@ -250,11 +248,6 @@ mod x86 {
         #[inline(always)]
         fn times(self, o: Self) -> Self {
             Self(unsafe { _mm512_mul_pd(self.0, o.0) })
-        }
-
-        #[inline(always)]
-        fn times_minus(self, a: Self, b: Self) -> Self {
-            Self(unsafe { _mm512_fmsub_pd(self.0, a.0, b.0) })
         }
 
         #[inline(always)]
@@ -387,11 +380,6 @@ mod x86 {
         }
 
         #[inline(always)]
-        fn times_minus(self, a: Self, b: Self) -> Self {
-            halves!(_mm256_fmsub_pd; self, a, b)
-        }
-
-        #[inline(always)]
         fn minus_product(self, a: Self, b: Self) -> Self {
             halves!(_mm256_fnmadd_pd; a, b, self)
         }
@@ -515,13 +503,6 @@ mod arm {
         #[inline(always)]
         fn times(self, o: Self) -> Self {
             quarters!(vmulq_f64; self, o)
-        }
-
-        #[inline(always)]
-        fn times_minus(self, a: Self, b: Self) -> Self {
-            // the instruction computes b - self * a
-            let opposite = quarters!(vfmsq_f64; b, self, a);
-            quarters!(vnegq_f64; opposite)
         }
 
         #[inline(always)]

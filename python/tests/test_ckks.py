@@ -1,0 +1,80 @@
+"""The ciphertext operations, from Python."""
+
+import numpy as np
+import pytest
+from ckksml_engine import ckks
+
+RINGS = [1 << k for k in range(12, 18)]
+
+
+@pytest.fixture(scope="module")
+def setup():
+    context = ckks.Context(1 << 12, 3, 40, 60, 2)
+    secret = context.secret_key()
+    return context, secret, context.evaluation_keys(secret, [1, 7])
+
+
+def test_a_client_and_a_server_that_share_only_bytes(setup):
+    context, secret, keys = setup
+    x = np.random.default_rng(0).uniform(-1, 1, context.slots)
+    server = ckks.Context(1 << 12, 3, 40, 60, 2)
+    received = server.load_ciphertext(context.encrypt(secret, x).to_bytes())
+    server_keys = server.load_evaluation_keys(keys.to_bytes())
+    square = server.sum_of_products(server_keys, [(received, received)])
+    weights = server.encode(x, 2)
+    result = server.weighted_sum([square, received], [0.5, -1.0], 2)
+    result = server.add(result, server.weighted_sum([square], [weights], 2))
+    result = server.rotate(server_keys, server.add_number(result, 3.0), 7)
+    same_client = context.load_secret_key(secret.to_bytes())
+    got = context.decrypt(same_client, context.load_ciphertext(result.to_bytes()))
+    np.testing.assert_allclose(got, np.roll(x**2 / 2 - x + x**3 + 3, -7), atol=1e-6)
+    assert result.level == 1 and server_keys.steps() == [1, 7]
+
+
+def test_new_ciphertexts_take_half_the_bytes(setup):
+    context, secret, keys = setup
+    new = context.encrypt(secret, np.ones(4))
+    used = context.at_level(new, 2)
+    assert len(new.to_bytes()) < 0.7 * len(used.to_bytes())
+    assert abs(len(keys.to_bytes()) - 3 * context.bytes_per_key) < 100
+
+
+def test_errors(setup):
+    context, secret, keys = setup
+    x = context.encrypt(secret, np.ones(4))
+    with pytest.raises(RuntimeError, match="no key to rotate by 2"):
+        context.rotate(keys, x, 2)
+    with pytest.raises(RuntimeError, match="deeper"):
+        context.sum_of_products(keys, [(context.at_level(x, 0), x)])
+    with pytest.raises(RuntimeError, match="another level"):
+        context.add_plain(x, context.encode(np.ones(4), 1))
+    with pytest.raises(ValueError, match="not finite"):
+        context.encrypt(secret, np.array([np.nan]))
+    with pytest.raises(ValueError, match="do not fit"):
+        context.encrypt(secret, np.ones(context.slots + 1))
+    with pytest.raises(ValueError, match="not a ciphertext"):
+        context.load_ciphertext(x.to_bytes()[:-1])
+    with pytest.raises(ValueError, match="at least one"):
+        context.sum_of_products(keys, [])
+    with pytest.raises(ValueError, match="no primes"):
+        ckks.Context(1 << 12, 3, 60, 61, 2)
+
+
+def test_parameters_are_secure():
+    n, special = ckks.choose(RINGS, 8, 40, 60, 128)
+    assert ckks.Context(n, 8, 40, 60, special).modulus_bits <= {1 << 14: 438, 1 << 15: 881}[n]
+    assert ckks.choose([1 << 12], 8, 40, 60, 128) is None
+    assert ckks.choose([1 << 12], 8, 40, 60, None) is not None
+
+
+def test_results_do_not_depend_on_the_threads(setup):
+    context, secret, keys = setup
+    x = context.encrypt(secret, np.ones(4))
+    before = ckks.threads()
+    results = []
+    for count in (1, 3):
+        ckks.set_threads(count)
+        assert ckks.threads() == count
+        results.append(context.sum_of_products(keys, [(x, x)]).to_bytes())
+    ckks.set_threads(before)
+    assert results[0] == results[1]

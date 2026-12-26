@@ -1,5 +1,7 @@
 //! Python interface of the engine. Objects travel as `bytes`; samples and scores are NumPy matrices.
 
+mod ckks;
+
 use ckksml_engine::linear;
 use ckksml_engine::security::Security;
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
@@ -160,5 +162,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<LinearPlan>()?;
     m.add_class::<LinearClient>()?;
-    m.add_class::<LinearServer>()
+    m.add_class::<LinearServer>()?;
+    ckks::register(m)
 }

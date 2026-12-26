@@ -168,12 +168,15 @@ impl Vector {
 }
 
 impl Vector {
-    /// Transforms values of at most 2.6 q in absolute value. `sink` receives consecutive blocks of the result, with
-    /// their number; its values are at most 3.8 q.
+    /// Transforms values of at most q in absolute value. `sink` receives consecutive blocks of the result, with their
+    /// number; its values are at most `3 * 2^50` in absolute value.
     #[inline(always)]
     pub(crate) fn forward<L: Lanes>(&self, x: &mut [f64], mut sink: impl Sink<[L; 8]>) {
-        // values are at most 2.6 q before each pair of layers
+        // A pair of layers adds up to 1.9 q to the values, or takes them from 3.8 q to 2.2 q when it reduces them. So it is
+        // enough to reduce in every other pair, and small primes need no reduction.
         let (n, q) = (x.len(), self.q.splat::<L>());
+        let small = self.is_small();
+        let mut reduce = false;
         let (mut blocks, mut size) = (1, n);
         if (n / 8).trailing_zeros() % 2 == 1 {
             let w = self.roots.one(1);
@@ -196,7 +199,10 @@ impl Vector {
                 let low = x0.as_chunks_mut().0.iter_mut().zip(x1.as_chunks_mut().0);
                 let high = x2.as_chunks_mut().0.iter_mut().zip(x3.as_chunks_mut().0);
                 for ((x0, x1), (x2, x3)) in low.zip(high) {
-                    let (a0, a1) = (L::load(x0).reduce(q), L::load(x1).reduce(q));
+                    let (mut a0, mut a1) = (L::load(x0), L::load(x1));
+                    if reduce {
+                        (a0, a1) = (a0.reduce(q), a1.reduce(q));
+                    }
                     let (t2, t3) = (L::load(x2).mul_factor(w1, q), L::load(x3).mul_factor(w1, q));
                     let (b0, b2) = (a0.add(t2), a0.sub(t2));
                     let (b1, b3) = (a1.add(t3).mul_factor(w2, q), a1.sub(t3).mul_factor(w3, q));
@@ -208,12 +214,14 @@ impl Vector {
             }
             blocks *= 4;
             size /= 4;
+            reduce = !reduce && !small;
         }
         for (b, (x, w)) in x.as_chunks::<8>().0.as_chunks::<LANES>().0.iter().zip(&self.last).enumerate() {
             let w = w.map(|(w, quotient)| (L::load(&w), L::load(&quotient)));
             let mut x = L::transposed(x.map(|x| L::load(&x)));
             for j in 0..4 {
-                let (u, t) = (x[j].reduce(q), x[j + 4].mul_factor(w[0], q));
+                let u = if small { x[j] } else { x[j].reduce(q) };
+                let t = x[j + 4].mul_factor(w[0], q);
                 (x[j], x[j + 4]) = (u.add(t), u.sub(t));
             }
             for j in [0, 1, 4, 5] {
@@ -230,23 +238,30 @@ impl Vector {
         }
     }
 
-    /// Inverse of the transform times `scale` / `n`, for values of at most 4 q in absolute value. `sink` receives
+    /// Whether the values can grow to 256 times the prime.
+    fn is_small(&self) -> bool {
+        self.modulus.value() < 1 << 44
+    }
+
+    /// Inverse of the transform times `scale` / `n`, for values of at most 1.2 q in absolute value. `sink` receives
     /// consecutive vectors of the result, with their number; its values are at most 0.75 q.
     #[inline(always)]
     pub(crate) fn inverse<L: Lanes>(&self, x: &mut [f64], scale: u64, mut sink: impl Sink<L>) {
-        // values are at most q between layers
+        // Values are at most q before each pair of layers, or 8 q for small primes: these skip the reductions of the first
+        // three layers. A pair makes sums of at most 4 times as much, which the second layer reduces.
+        let small = self.is_small();
         let (n, q) = (x.len(), self.q.splat::<L>());
         for (group, w) in x.as_chunks_mut::<8>().0.as_chunks_mut::<LANES>().0.iter_mut().zip(&self.first) {
             let w = w.map(|(w, quotient)| (L::load(&w), L::load(&quotient)));
             let mut x = L::transposed(group.map(|x| L::load(&x)));
             for j in [0, 2, 4, 6] {
-                (x[j], x[j + 1]) = pair(q, x[j], x[j + 1], w[3 + j / 2]);
+                (x[j], x[j + 1]) = pair(q, x[j], x[j + 1], w[3 + j / 2], !small);
             }
             for j in [0, 1, 4, 5] {
-                (x[j], x[j + 2]) = pair(q, x[j], x[j + 2], w[1 + j / 4]);
+                (x[j], x[j + 2]) = pair(q, x[j], x[j + 2], w[1 + j / 4], !small);
             }
             for j in 0..4 {
-                (x[j], x[j + 4]) = pair(q, x[j], x[j + 4], w[0]);
+                (x[j], x[j + 4]) = pair(q, x[j], x[j + 4], w[0], !small);
             }
             for (x, out) in L::transposed(x).into_iter().zip(group) {
                 x.store(out);
@@ -264,9 +279,9 @@ impl Vector {
                 let low = x0.as_chunks_mut().0.iter_mut().zip(x1.as_chunks_mut().0);
                 let high = x2.as_chunks_mut().0.iter_mut().zip(x3.as_chunks_mut().0);
                 for ((x0, x1), (x2, x3)) in low.zip(high) {
-                    let (b0, b1) = pair(q, L::load(x0), L::load(x1), w2);
-                    let (b2, b3) = pair(q, L::load(x2), L::load(x3), w3);
-                    let ((c0, c2), (c1, c3)) = (pair(q, b0, b2, w1), pair(q, b1, b3, w1));
+                    let (b0, b1) = pair(q, L::load(x0), L::load(x1), w2, false);
+                    let (b2, b3) = pair(q, L::load(x2), L::load(x3), w3, false);
+                    let ((c0, c2), (c1, c3)) = (pair(q, b0, b2, w1, true), pair(q, b1, b3, w1, !small));
                     c0.store(x0);
                     c1.store(x1);
                     c2.store(x2);
@@ -280,7 +295,7 @@ impl Vector {
             let w = self.inverse_roots.one(1);
             let (low, high) = x.split_at_mut(n / 2);
             for (a, b) in low.as_chunks_mut().0.iter_mut().zip(high.as_chunks_mut().0) {
-                let (u, t) = pair(q, L::load(a), L::load(b), w);
+                let (u, t) = pair(q, L::load(a), L::load(b), w, true);
                 u.store(a);
                 t.store(b);
             }
@@ -300,8 +315,9 @@ impl Vector {
 
 /// A butterfly of the inverse.
 #[inline(always)]
-fn pair<L: Lanes>(q: Prime<L>, u: L, t: L, w: (L, L)) -> (L, L) {
-    (u.add(t).reduce(q), u.sub(t).mul_factor(w, q))
+fn pair<L: Lanes>(q: Prime<L>, u: L, t: L, w: (L, L), reduce: bool) -> (L, L) {
+    let sum = u.add(t);
+    (if reduce { sum.reduce(q) } else { sum }, u.sub(t).mul_factor(w, q))
 }
 
 struct Forward<'a>(&'a Vector, &'a mut [u64], &'a mut [f64]);

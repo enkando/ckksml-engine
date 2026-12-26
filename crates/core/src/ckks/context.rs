@@ -18,10 +18,10 @@ const PARALLEL: usize = 1 << 16;
 
 /// Division by the product of the last primes of a polynomial.
 #[derive(Clone, Debug)]
-struct Divider {
-    converter: Converter,
+pub(super) struct Divider {
+    pub(super) converter: Converter,
     /// Inverse of the product modulo each prime that is kept.
-    inverses: Vec<Factor>,
+    pub(super) inverses: Vec<Factor>,
 }
 
 impl Divider {
@@ -45,11 +45,11 @@ pub struct Context {
     /// For each prime `i`, from the primes of its digit up to `i` to every prime.
     raise: Vec<Converter>,
     /// Division by the special primes.
-    lower: Divider,
+    pub(super) lower: Divider,
     /// For each level above 0, division by its prime.
-    rescale: Vec<Divider>,
+    pub(super) rescale: Vec<Divider>,
     /// For each level above 0, division by its prime and by the special primes.
-    lower_and_rescale: Vec<Divider>,
+    pub(super) lower_and_rescale: Vec<Divider>,
     /// Product of the special primes modulo each prime of the chain.
     special_product: Vec<Factor>,
 }
@@ -119,6 +119,11 @@ impl Context {
     /// Transform tables: primes of the chain, then special primes.
     pub(super) fn tables(&self) -> &[Ntt] {
         &self.tables
+    }
+
+    #[cfg(test)]
+    pub(super) fn without_vectors(&mut self) {
+        self.tables.iter_mut().for_each(Ntt::without_vectors);
     }
 
     pub(super) fn special_product(&self) -> &[Factor] {

@@ -29,7 +29,7 @@ impl Ciphertext {
 /// An encoded vector that is not secret.
 #[derive(Clone, Debug)]
 pub struct Plain {
-    rows: Vec<u64>,
+    pub(super) rows: Vec<u64>,
     level: usize,
 }
 
@@ -213,17 +213,20 @@ impl Context {
             return Err(Error::OtherLevel);
         }
         let (n, count, scale) = (self.size(), self.count(level), self.scale(level));
-        let number = |x: &Ciphertext, w: f64| (w * scale * (scale / self.scale(x.level))).round() as i128;
+        // the weight of each number, which also absorbs the difference of scale of its term
+        let number = |&(x, w): &(&Ciphertext, Weight)| match w {
+            Weight::Number(w) => (w * scale * (scale / self.scale(x.level))).round() as i128,
+            Weight::Vector(_) => 0,
+        };
+        let numbers: Vec<i128> = terms.iter().map(number).collect();
+        if self.has_vectors() {
+            let [c0, c1] = self.weighted_sum_with_vectors(terms, &numbers, level);
+            return Ok(Ciphertext { level: level - 1, c0, c1, seed: None });
+        }
         let (mut c0, mut c1) = (vec![0; count * n], vec![0; count * n]);
         self.for_row_pairs(&mut c0, &mut c1, |i, r0, r1| {
             let (m, wide) = (self.tables()[i].modulus(), self.wide(i));
-            let numbers: Vec<u64> = terms
-                .iter()
-                .map(|(x, w)| match w {
-                    Weight::Number(w) => m.from_integer(number(x, *w)),
-                    Weight::Vector(_) => 0,
-                })
-                .collect();
+            let numbers: Vec<u64> = numbers.iter().map(|&w| m.from_integer(w)).collect();
             for (b, (r0, r1)) in r0.chunks_mut(BLOCK).zip(r1.chunks_mut(BLOCK)).enumerate() {
                 let at = i * n + b * BLOCK..i * n + b * BLOCK + r0.len();
                 let (mut s0, mut s1) = ([0_u128; BLOCK], [0_u128; BLOCK]);
@@ -269,6 +272,11 @@ impl Context {
         }
         let (n, count) = (self.size(), self.count(level));
         // d0 + d1 s + d2 s^2
+        if self.has_vectors() {
+            let [d0, d1, d2] = &self.products_with_vectors(terms, count);
+            let [c0, c1] = self.relinearize_with_vectors([d0, d1, d2], level, &keys.relinearization);
+            return Ok(Ciphertext { level: level - 1, c0, c1, seed: None });
+        }
         let mut d = vec![0; 3 * count * n];
         let (d01, d2) = d.split_at_mut(2 * count * n);
         let (d0, d1) = d01.split_at_mut(count * n);
@@ -367,17 +375,23 @@ impl Context {
             return Ok(x.clone());
         }
         let rotation = keys.rotations.get(&k).ok_or(Error::NoRotation(k))?;
-        let [mut s0, mut s1] = self.switch(&x.c1, x.level, &rotation.key);
-        rayon::join(|| self.lower(&mut s0, x.level), || self.lower(&mut s1, x.level));
+        let [s0, s1] = if self.has_vectors() {
+            self.switch_with_vectors(x, &rotation.key)
+        } else {
+            let [mut s0, mut s1] = self.switch(&x.c1, x.level, &rotation.key);
+            rayon::join(|| self.lower(&mut s0, x.level), || self.lower(&mut s1, x.level));
+            self.for_rows(&mut s0, |i, row| {
+                let m = self.tables()[i].modulus();
+                row.iter_mut().zip(&x.c0[i * self.size()..]).for_each(|(s, &x)| *s = m.add(*s, x));
+            });
+            [s0, s1]
+        };
         let n = self.size();
         let (mut c0, mut c1) = (vec![0; s0.len()], vec![0; s0.len()]);
         self.for_row_pairs(&mut c0, &mut c1, |i, r0, r1| {
-            let (m, at) = (self.tables()[i].modulus(), i * n..(i + 1) * n);
-            let (s0, s1, x0) = (&s0[at.clone()], &s1[at.clone()], &x.c0[at]);
+            let (s0, s1) = (&s0[i * n..(i + 1) * n], &s1[i * n..(i + 1) * n]);
             for ((r0, r1), &j) in r0.iter_mut().zip(r1).zip(&rotation.order) {
-                let j = j as usize;
-                *r0 = m.add(s0[j], x0[j]);
-                *r1 = s1[j];
+                (*r0, *r1) = (s0[j as usize], s1[j as usize]);
             }
         });
         Ok(Ciphertext { level: x.level, c0, c1, seed: None })
@@ -471,6 +485,30 @@ mod tests {
             }
         }
         assert_eq!(t.c.rotate(&t.keys, &x, 2).err(), Some(Error::NoRotation(2)));
+    }
+
+    #[test]
+    fn vectors_and_integers_agree() {
+        for (depth, scale_bits, special) in [(3, 40, 1), (5, 50, 2), (9, 35, 4)] {
+            let t = setup(depth, scale_bits, special);
+            let mut integers = Context::from_chain(t.c.chain().clone());
+            integers.without_vectors();
+            let (x, y) = (t.c.encrypt(&t.s, &t.x), t.c.encrypt(&t.s, &t.y));
+            for level in 1..=depth {
+                let (x, y) = (t.c.at_level(&x, level).unwrap(), t.c.at_level(&y, level).unwrap());
+                let plain = t.c.encode(&t.y, level);
+                for step in [None, Some(0), Some(1)] {
+                    let number = Weight::Number(-0.75);
+                    let compute = |c: &Context| match step {
+                        None => c.sum_of_products(&t.keys, &[(&x, &y), (&x, &x)]).unwrap(),
+                        Some(0) => c.weighted_sum(&[(&x, number), (&y, Weight::Vector(&plain))], level).unwrap(),
+                        Some(k) => c.rotate(&t.keys, &x, k).unwrap(),
+                    };
+                    let (a, b) = (compute(&t.c), compute(&integers));
+                    assert!(a.c0 == b.c0 && a.c1 == b.c1, "depth {depth}, level {level}, {step:?}");
+                }
+            }
+        }
     }
 
     #[test]

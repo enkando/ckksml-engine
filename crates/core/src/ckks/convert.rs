@@ -7,6 +7,7 @@
 use rayon::prelude::*;
 
 use crate::modulus::{Factor, Modulus, Wide};
+use crate::simd::{Factors, Kernel, LANES, Lanes, Prime};
 
 #[derive(Clone, Debug)]
 struct Target {
@@ -15,6 +16,8 @@ struct Target {
     weights: Vec<u64>,
     /// Minus the product of all source primes.
     minus_product: u64,
+    /// The weights, then `minus_product`, for vectors.
+    factors: Factors,
 }
 
 /// Tables from a set of source primes to a set of target primes.
@@ -42,15 +45,31 @@ impl Converter {
         };
         let source =
             |(i, &m): (usize, &Modulus)| (m, m.public_factor(m.inv(product_without(i, m))), 1.0 / m.value() as f64);
-        let target = |&m: &Modulus| Target {
-            wide: m.wide(),
-            weights: (0..sources.len()).map(|i| product_without(i, m)).collect(),
-            minus_product: m.neg(product_without(usize::MAX, m)),
+        let target = |&m: &Modulus| {
+            let weights: Vec<u64> = (0..sources.len()).map(|i| product_without(i, m)).collect();
+            let minus_product = m.neg(product_without(usize::MAX, m));
+            let factors = Factors::new(weights.iter().copied().chain([minus_product]), Prime::new(m.value()));
+            Target { wide: m.wide(), weights, minus_product, factors }
         };
         Self {
             sources: sources.iter().enumerate().map(source).collect(),
             targets: targets.iter().map(target).collect(),
         }
+    }
+
+    /// Number of source primes.
+    pub(crate) fn count(&self) -> usize {
+        self.sources.len()
+    }
+
+    /// The factor that prepares a residue modulo source prime number `source`.
+    pub(crate) fn inverse(&self, source: usize) -> u64 {
+        self.sources[source].1.w
+    }
+
+    /// The factors of [`convert`] for target prime number `target`.
+    pub(crate) fn factors(&self, target: usize) -> &Factors {
+        &self.targets[target].factors
     }
 
     /// Prepares coefficients modulo each source prime.
@@ -85,6 +104,46 @@ impl Converter {
             }
             block.iter_mut().zip(&sums).for_each(|(x, &s)| *x = t.wide.reduce(s));
         }
+    }
+}
+
+/// The version of [`Converter::prepare`] with vectors. The rows hold the residues times [`Converter::inverse`], with
+/// any sign, and a last row to write.
+pub(crate) struct Prepare<'a> {
+    pub(crate) converter: &'a Converter,
+    pub(crate) rows: &'a mut [f64],
+}
+
+impl Kernel for Prepare<'_> {
+    #[inline(always)]
+    fn call<L: Lanes>(self) {
+        let count = self.converter.sources.len();
+        let n = self.rows.len() / (count + 1);
+        let (parts, excess) = self.rows.split_at_mut(count * n);
+        for (i, e) in excess.as_chunks_mut::<LANES>().0.iter_mut().enumerate() {
+            let mut sum = L::splat(0.0);
+            for (part, &(_, _, inverse)) in parts.chunks_exact(n).zip(&self.converter.sources) {
+                sum = sum.add(L::load(&part.as_chunks().0[i]).times(L::splat(inverse)));
+            }
+            sum.round().store(e);
+        }
+    }
+}
+
+/// The version of [`Converter::write`] with vectors: the sum of the prepared `rows` times their `factors`, at most
+/// 0.51 q in absolute value.
+#[inline(always)]
+pub(crate) fn convert<L: Lanes>((rows, factors): (&[f64], &Factors), out: &mut [f64], q: Prime<L>) {
+    let n = out.len();
+    for (i, out) in out.as_chunks_mut().0.iter_mut().enumerate() {
+        let mut sum = L::splat(0.0);
+        for (k, row) in rows.chunks_exact(n).enumerate() {
+            sum = sum.add(L::load(&row.as_chunks().0[i]).mul_factor(factors.one(k), q));
+            if k % 8 == 7 {
+                sum = sum.reduce(q);
+            }
+        }
+        sum.reduce(q).store(out);
     }
 }
 

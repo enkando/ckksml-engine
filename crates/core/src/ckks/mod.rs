@@ -7,6 +7,7 @@ mod context;
 mod convert;
 mod embedding;
 mod keys;
+mod vector;
 
 pub use chain::{Chain, Shape};
 pub use cipher::{Ciphertext, Error, Plain, Weight};

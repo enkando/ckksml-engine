@@ -59,20 +59,14 @@ impl Writer {
 
     /// Appends residues below `2^MAX_BITS`, without their count.
     pub fn residues(&mut self, x: &[u64]) -> &mut Self {
-        let (mut pending, mut bits) = (0_u64, 0);
-        for &v in x {
-            debug_assert!(v >> MAX_BITS == 0);
-            // at most 7 bits are pending, so the value fits
-            pending |= v << bits;
-            bits += MAX_BITS;
-            while bits >= 8 {
-                self.0.push(pending as u8);
-                pending >>= 8;
-                bits -= 8;
-            }
-        }
-        if bits > 0 {
-            self.0.push(pending as u8);
+        debug_assert!(x.iter().all(|v| v >> MAX_BITS == 0));
+        self.0.reserve(x.len() * 25 / 4 + 1);
+        let (blocks, rest) = x.as_chunks();
+        blocks.iter().for_each(|&block| self.0.extend(pack(block)));
+        if !rest.is_empty() {
+            let mut block = [0; 4];
+            block[..rest.len()].copy_from_slice(rest);
+            self.0.extend(&pack(block)[..(rest.len() * MAX_BITS as usize).div_ceil(8)]);
         }
         self
     }
@@ -120,26 +114,47 @@ impl<'a> Reader<'a> {
     /// The next `count` residues, below `2^MAX_BITS`.
     pub fn residues(&mut self, count: usize) -> Result<Vec<u64>, Malformed> {
         let raw = self.bytes(count.checked_mul(MAX_BITS as usize).ok_or(Malformed)?.div_ceil(8))?;
-        let mask = (1_u128 << MAX_BITS) - 1;
-        let mut out = Vec::with_capacity(count);
-        let (mut pending, mut bits) = (0_u128, 0);
-        for &byte in raw {
-            pending |= u128::from(byte) << bits;
-            bits += 8;
-            if bits >= MAX_BITS {
-                out.push((pending & mask) as u64);
-                pending >>= MAX_BITS;
-                bits -= MAX_BITS;
-            }
+        let (blocks, rest) = raw.as_chunks();
+        let mut out = Vec::with_capacity(count.next_multiple_of(4));
+        blocks.iter().for_each(|block| out.extend(unpack(block)));
+        if !rest.is_empty() {
+            let mut block = [0; 25];
+            block[..rest.len()].copy_from_slice(rest);
+            out.extend(unpack(&block));
         }
         // the padding of the last byte must be zero, so equal objects have equal bytes
-        if pending == 0 { Ok(out) } else { Err(Malformed) }
+        if out[count..].iter().all(|&x| x == 0) {
+            out.truncate(count);
+            Ok(out)
+        } else {
+            Err(Malformed)
+        }
     }
 
     /// Ends the reading: nothing may be left.
     pub fn finish(self) -> Result<(), Malformed> {
         if self.0.is_empty() { Ok(()) } else { Err(Malformed) }
     }
+}
+
+/// Four residues of 50 bits in 25 bytes.
+fn pack([a, b, c, d]: [u64; 4]) -> [u8; 25] {
+    let mut out = [0; 25];
+    out[..8].copy_from_slice(&(a | b << 50).to_le_bytes());
+    out[8..16].copy_from_slice(&(b >> 14 | c << 36).to_le_bytes());
+    out[16..24].copy_from_slice(&(c >> 28 | d << 22).to_le_bytes());
+    out[24] = (d >> 42) as u8;
+    out
+}
+
+/// Undoes [`pack`].
+fn unpack(x: &[u8; 25]) -> [u64; 4] {
+    // the residue starts at bit 8 * byte + shift
+    let read = |byte: usize, shift: u32| {
+        let word = u64::from_le_bytes(x[byte..byte + 8].try_into().expect("eight bytes"));
+        word >> shift & ((1 << MAX_BITS) - 1)
+    };
+    [read(0, 0), read(6, 2), read(12, 4), read(17, 14)]
 }
 
 #[cfg(test)]
@@ -161,6 +176,18 @@ mod tests {
             assert_eq!(r.residues(count as usize), Ok(residues));
             assert_eq!(r.bytes(3), Ok(&b"end"[..]));
             assert_eq!(r.finish(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn residues_are_consecutive_bits() {
+        let x: Vec<u64> = (1..=11_u64).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 14).collect();
+        let mut w = Writer::new(Kind::LinearRequest);
+        w.residues(&x);
+        let data = &w.finish()[6..];
+        let bit = |i: usize| u64::from(data[i / 8] >> (i % 8) & 1);
+        for (i, &v) in x.iter().enumerate() {
+            assert_eq!(v, (0..50).map(|j| bit(50 * i + j) << j).sum::<u64>());
         }
     }
 

@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = ["numpy"]
 license = "BSD-3-Clause"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "THIRD_PARTY_LICENSES.txt"]
 authors = [{ name = "Bryan Kano Ferreira" }]
 classifiers = [
     "Development Status :: 2 - Pre-Alpha",

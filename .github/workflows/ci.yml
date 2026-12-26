@@ -23,7 +23,7 @@ jobs:
       - run: cargo doc --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
-      - run: pipx run ruff check python && pipx run ruff format --check python
+      - run: pipx run ruff check python ci && pipx run ruff format --check python ci
 
   tests:
     name: tests (${{ matrix.os }})

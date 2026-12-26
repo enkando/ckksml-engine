@@ -1,0 +1,98 @@
+# Builds the Python package for every system, then installs each file on a clean machine without Rust and tests it
+# there: the package itself, and encrypted predictions of every model of ckksml. One file serves Python 3.12 and later.
+# The files stay with the run; nothing is published.
+name: wheels
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wheels-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build (${{ matrix.wheel }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, wheel: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, wheel: linux-aarch64 }
+          - { os: windows-2025, target: x86_64-pc-windows-msvc, wheel: windows-x86_64 }
+          - { os: macos-26-intel, target: x86_64-apple-darwin, wheel: macos-x86_64 }
+          - { os: macos-26, target: aarch64-apple-darwin, wheel: macos-arm64 }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - if: matrix.wheel == 'linux-x86_64'
+        run: python ci/third_party_licenses.py --check
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: "2_28"           # glibc 2.28, like the other backends of ckksml
+          args: --release --locked --out dist
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.wheel }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  test:
+    name: clean install (${{ matrix.os }}, Python ${{ matrix.python }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, python: "3.12", wheel: linux-x86_64 }
+          - { os: ubuntu-24.04, python: "3.14", wheel: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, python: "3.13", wheel: linux-aarch64 }
+          - { os: windows-2025, python: "3.12", wheel: windows-x86_64 }
+          - { os: windows-2025, python: "3.14", wheel: windows-x86_64 }
+          - { os: macos-26-intel, python: "3.13", wheel: macos-x86_64 }
+          - { os: macos-15, python: "3.12", wheel: macos-arm64 }
+          - { os: macos-26, python: "3.14", wheel: macos-arm64 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: wheel-${{ matrix.wheel }}
+          path: dist
+      - name: Install the package, without Rust
+        run: |
+          rm -rf ~/.cargo ~/.rustup
+          python -m pip install numpy pytest
+          python -m pip install --no-index --find-links dist ckksml-engine
+      - name: Tests of the package
+        # outside the checkout, so that the installed package is the one imported
+        run: cp -r python/tests "$RUNNER_TEMP/tests" && cd "$RUNNER_TEMP" && python -m pytest -q tests
+      - name: ckksml at full security
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/ckksml.zip" https://github.com/enkando/ckksml/archive/refs/heads/main.zip
+          python -m pip install "ckksml[xgboost] @ file://$(python -c 'import os, pathlib; print(pathlib.Path(os.environ["RUNNER_TEMP"], "ckksml.zip").as_uri()[7:])')"
+          cp ci/check_ckksml.py "$RUNNER_TEMP" && cd "$RUNNER_TEMP" && python check_ckksml.py
+      - name: Every model of ckksml
+        env:
+          CKKSML_BACKEND: ckksml-engine
+        run: |
+          cd "$RUNNER_TEMP" && python -m zipfile -e ckksml.zip src
+          cd src/ckksml-main && python -m pytest -q -p no:cacheprovider tests/test_every_model.py

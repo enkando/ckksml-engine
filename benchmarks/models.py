@@ -46,6 +46,7 @@ def main():
 
     import numpy as np
     from ckksml import CKKSParams
+    from ckksml.ckks import available_backends, get_library
     from sklearn.datasets import load_breast_cancer
     from sklearn.preprocessing import StandardScaler
 
@@ -55,6 +56,10 @@ def main():
     print(f"{platform.processor() or platform.machine()}, {os.cpu_count()} CPUs, {platform.system()}", flush=True)
     header = f"{'model':30}{'backend':15}{'ring':>6}{'encrypt':>10}{'server':>10}{'decrypt':>10}{'error':>10}"
     print(header + "\n" + "-" * len(header), flush=True)
+    for backend in set(args.backends) & set(available_backends()):
+        used = get_library(backend).current_threads()
+        if args.threads and backend != "seal" and used != args.threads:
+            parser.error(f"{backend} uses {used} threads")
     rows = []
     for name in models(CKKSParams()):
         for backend in args.backends:

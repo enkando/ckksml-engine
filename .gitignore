@@ -1,0 +1,8 @@
+/target
+__pycache__/
+*.pyd
+*.so
+*.whl
+.venv/
+.pytest_cache/
+.ruff_cache/

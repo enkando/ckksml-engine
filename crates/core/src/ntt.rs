@@ -27,7 +27,7 @@ impl Ntt {
             let mut out = vec![Factor::default(); n];
             let mut power = 1;
             for i in 0..n {
-                out[i.reverse_bits() >> shift] = modulus.factor(power);
+                out[i.reverse_bits() >> shift] = modulus.public_factor(power);
                 power = modulus.mul(power, root);
             }
             out

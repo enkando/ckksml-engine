@@ -12,6 +12,8 @@ pub const MAX_BITS: u32 = 50;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Modulus {
     q: u64,
+    /// `floor(2^(2 bits) / q)`, for Barrett reduction.
+    ratio: u64,
 }
 
 /// A fixed factor `w` with `floor(w * 2^64 / q)`, for fast repeated products (Shoup's method).
@@ -40,6 +42,12 @@ impl Wide {
         let sum = m.mul_lazy((x >> 64) as u64, self.word) + m.mul_lazy(x as u64, self.one);
         reduce_once(reduce_once(sum, 2 * m.q), m.q)
     }
+
+    /// `x` modulo the prime, for `|x| < 2^70 q`. The time does not depend on `x`.
+    #[inline(always)]
+    pub fn reduce_signed(self, x: i128) -> u64 {
+        self.reduce((x + (i128::from(self.modulus.q) << 70)) as u128)
+    }
 }
 
 /// `x - q` when `x >= q`, else `x`, without a branch. Needs `x < 2^63` and `q < 2^63`.
@@ -52,7 +60,8 @@ impl Modulus {
     /// The modulus `q`, an odd prime of at most [`MAX_BITS`] bits.
     pub fn new(q: u64) -> Self {
         assert!(q > 2 && q >> MAX_BITS == 0 && is_prime(q), "{q} is not a prime of at most {MAX_BITS} bits");
-        Self { q }
+        let bits = 64 - q.leading_zeros();
+        Self { q, ratio: ((1_u128 << (2 * bits)) / u128::from(q)) as u64 }
     }
 
     /// The prime.
@@ -84,9 +93,20 @@ impl Modulus {
         reduce_once(self.q - a, self.q)
     }
 
-    /// `a * b`. Only for public values: the division may take a time that depends on them.
+    /// `a * b` (Barrett's method). The time does not depend on the values.
+    #[inline(always)]
     pub fn mul(self, a: u64, b: u64) -> u64 {
-        (u128::from(a) * u128::from(b) % u128::from(self.q)) as u64
+        debug_assert!(a < self.q && b < self.q);
+        let (x, bits) = (u128::from(a) * u128::from(b), self.bits());
+        let high = (x >> (bits - 1)) as u64;
+        let estimate = (u128::from(high) * u128::from(self.ratio)) >> (bits + 1);
+        let rest = (x as u64).wrapping_sub((estimate as u64).wrapping_mul(self.q)); // below 3q
+        reduce_once(reduce_once(rest, 2 * self.q), self.q)
+    }
+
+    /// The residue of any signed integer. Only for public values.
+    pub fn from_integer(self, x: i128) -> u64 {
+        x.rem_euclid(i128::from(self.q)) as u64
     }
 
     /// `a^e`, for public values.
@@ -120,6 +140,12 @@ impl Modulus {
             quotient = (quotient << 1) | (1 - below);
         }
         Factor { w, quotient }
+    }
+
+    /// [`Modulus::factor`] for public values, much faster.
+    pub fn public_factor(self, w: u64) -> Factor {
+        debug_assert!(w < self.q);
+        Factor { w, quotient: ((u128::from(w) << 64) / u128::from(self.q)) as u64 }
     }
 
     /// `x * f.w` in `[0, 2q)`, for any `x`.
@@ -225,8 +251,10 @@ mod tests {
             for b in samples {
                 assert_eq!(m.add(a, b), (a + b) % q);
                 assert_eq!(m.sub(a, b), (a + q - b) % q);
+                assert_eq!(u128::from(m.mul(a, b)), u128::from(a) * u128::from(b) % u128::from(q));
                 let f = m.factor(b);
                 assert_eq!(u128::from(f.quotient), (u128::from(b) << 64) / u128::from(q));
+                assert_eq!(m.public_factor(b).quotient, f.quotient);
                 assert_eq!(m.mul_factor(a, f), m.mul(a, b));
                 let big = u64::MAX - a;
                 assert!(m.mul_lazy(big, f) < 2 * q);
@@ -235,6 +263,21 @@ mod tests {
         }
         assert_eq!((m.from_signed(-1), m.from_signed(0), m.from_signed(7)), (q - 1, 0, 7));
         assert_eq!(m.mul(m.inv(12345), 12345), 1);
+        assert_eq!(m.from_integer(-(i128::from(q) << 40) - 5), q - 5);
+        assert_eq!(m.wide().reduce_signed(-(i128::from(q) << 40) - 5), q - 5);
+        assert_eq!(m.wide().reduce_signed((i128::from(q) << 40) + 7), 7);
+    }
+
+    #[test]
+    fn products_are_reduced_for_every_size_of_prime() {
+        for bits in 15..=MAX_BITS {
+            for q in primes(bits, 1 << 8, 2) {
+                let m = Modulus::new(q);
+                for (a, b) in [(q - 1, q - 1), (q - 1, q / 2 + 1), (q / 3, 2 * (q / 3)), (1, q - 1)] {
+                    assert_eq!(u128::from(m.mul(a, b)), u128::from(a) * u128::from(b) % u128::from(q), "q = {q}");
+                }
+            }
+        }
     }
 
     #[test]

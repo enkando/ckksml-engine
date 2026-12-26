@@ -174,7 +174,7 @@ mod tests {
 
     #[test]
     fn primality_agrees_with_trial_division() {
-        let slow = |n: u64| n >= 2 && (2..).take_while(|d| d * d <= n).all(|d| n % d != 0);
+        let slow = |n: u64| n >= 2 && (2..).take_while(|d| d * d <= n).all(|d| !n.is_multiple_of(d));
         assert!((0..5000).all(|n| is_prime(n) == slow(n)));
         assert!(!is_prime(3_215_031_751)); // strong pseudoprime to the bases 2, 3, 5 and 7
         assert!(is_prime((1 << 61) - 1));

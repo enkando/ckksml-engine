@@ -1,5 +1,6 @@
 //! CKKS for whole programs: the operations that the instructions of the models are made of.
 
+mod bytes;
 pub mod chain;
 mod cipher;
 mod context;

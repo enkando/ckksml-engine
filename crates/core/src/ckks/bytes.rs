@@ -1,0 +1,207 @@
+//! Bytes of the parameters, keys and ciphertexts.
+
+use rayon::prelude::*;
+
+use super::chain::{Chain, Shape};
+use super::cipher::Ciphertext;
+use super::context::Context;
+use super::keys::{EvaluationKeys, Rotation, Secret, SwitchKey};
+use crate::sample::Seed;
+use crate::wire::{Kind, Malformed, Reader, Writer};
+
+/// Writes residues, row after row.
+fn write_rows(w: &mut Writer, rows: &[u64]) {
+    w.residues(rows);
+}
+
+/// Reads `tables.len()` rows, and checks every residue.
+fn read_rows(c: &Context, r: &mut Reader, count: usize) -> Result<Vec<u64>, Malformed> {
+    let rows = r.residues(count.checked_mul(c.size()).ok_or(Malformed)?)?;
+    let valid = |(i, row): (usize, &[u64])| {
+        let q = c.tables()[i].modulus().value();
+        row.iter().all(|&x| x < q)
+    };
+    if rows.par_chunks_exact(c.size()).enumerate().all(valid) { Ok(rows) } else { Err(Malformed) }
+}
+
+impl Shape {
+    /// The bytes to send. They are public.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new(Kind::Shape);
+        let numbers = [self.n, self.depth, self.scale_bits as usize, self.base_bits as usize, self.special];
+        numbers.into_iter().for_each(|x| {
+            w.number(x);
+        });
+        w.finish()
+    }
+
+    /// Reads [`Shape::to_bytes`]. The numbers are checked by [`Chain::new`].
+    pub fn from_bytes(data: &[u8]) -> Result<Self, Malformed> {
+        let mut r = Reader::new(data, Kind::Shape)?;
+        let mut small = || r.number().and_then(|x| u32::try_from(x).map_err(|_| Malformed));
+        let [n, depth, scale_bits, base_bits, special] = [small()?, small()?, small()?, small()?, small()?];
+        r.finish()?;
+        let shape = Self { n: n as usize, depth: depth as usize, scale_bits, base_bits, special: special as usize };
+        Chain::new(shape).map(|_| shape).ok_or(Malformed)
+    }
+}
+
+impl Secret {
+    /// The bytes to store. Anyone who reads them can decrypt.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new(Kind::Secret);
+        w.bytes(self.seed().as_bytes());
+        w.finish()
+    }
+
+    /// Reads [`Secret::to_bytes`].
+    pub fn from_bytes(c: &Context, data: &[u8]) -> Result<Self, Malformed> {
+        let mut r = Reader::new(data, Kind::Secret)?;
+        let seed = Seed::from_bytes(r.array()?);
+        r.finish()?;
+        Ok(Self::from_seed(c, seed))
+    }
+}
+
+impl SwitchKey {
+    fn write(&self, w: &mut Writer) {
+        w.bytes(self.seed.as_bytes());
+        self.parts.iter().for_each(|part| write_rows(w, &part.b));
+    }
+
+    fn read(c: &Context, r: &mut Reader) -> Result<Self, Malformed> {
+        let seed = Seed::from_bytes(r.array()?);
+        let digits = c.chain().digits.len();
+        let b = (0..digits).map(|_| read_rows(c, r, c.tables().len())).collect::<Result<_, _>>()?;
+        Ok(Self::from_rows(c, seed, b))
+    }
+}
+
+impl EvaluationKeys {
+    /// The bytes to send to the server. They are public.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new(Kind::EvaluationKeys);
+        w.number(self.rotations.len());
+        self.relinearization.write(&mut w);
+        for (&k, rotation) in &self.rotations {
+            w.number(k);
+            rotation.key.write(&mut w);
+        }
+        w.finish()
+    }
+
+    /// Reads [`EvaluationKeys::to_bytes`].
+    pub fn from_bytes(c: &Context, data: &[u8]) -> Result<Self, Malformed> {
+        let mut r = Reader::new(data, Kind::EvaluationKeys)?;
+        let count = r.number()?;
+        if count >= c.slots() {
+            return Err(Malformed);
+        }
+        let relinearization = SwitchKey::read(c, &mut r)?;
+        let mut rotations = std::collections::BTreeMap::new();
+        for _ in 0..count {
+            let k = r.number()?;
+            if k == 0 || k >= c.slots() || rotations.last_key_value().is_some_and(|(&last, _)| k <= last) {
+                return Err(Malformed);
+            }
+            let key = SwitchKey::read(c, &mut r)?;
+            rotations.insert(k, Rotation { key, order: c.permutation(c.rotation(k)) });
+        }
+        r.finish()?;
+        Ok(Self { relinearization, rotations })
+    }
+
+    /// Bytes of one key in [`EvaluationKeys::to_bytes`].
+    pub fn bytes_per_key(chain: &Chain) -> usize {
+        let residues = chain.digits.len() * (chain.primes.len() + chain.special.len()) * chain.shape.n;
+        32 + residues * crate::modulus::MAX_BITS as usize / 8
+    }
+}
+
+impl Ciphertext {
+    /// The bytes to send.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new(Kind::Ciphertext);
+        w.number(self.level).number(usize::from(self.seed.is_some()));
+        write_rows(&mut w, &self.c0);
+        match &self.seed {
+            Some(seed) => {
+                w.bytes(seed.as_bytes());
+            }
+            None => write_rows(&mut w, &self.c1),
+        }
+        w.finish()
+    }
+
+    /// Reads [`Ciphertext::to_bytes`].
+    pub fn from_bytes(c: &Context, data: &[u8]) -> Result<Self, Malformed> {
+        let mut r = Reader::new(data, Kind::Ciphertext)?;
+        let (level, seeded) = (r.number()?, r.number()?);
+        if level > c.top() || seeded > 1 {
+            return Err(Malformed);
+        }
+        let count = c.count(level);
+        let c0 = read_rows(c, &mut r, count)?;
+        let (c1, seed) = if seeded == 1 {
+            let seed = Seed::from_bytes(r.array()?);
+            (super::keys::uniform(c, &seed, 0, count), Some(seed))
+        } else {
+            (read_rows(c, &mut r, count)?, None)
+        };
+        r.finish()?;
+        Ok(Self { level, c0, c1, seed })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn everything_survives_the_bytes() {
+        let shape = Shape { n: 1 << 10, depth: 2, scale_bits: 40, base_bits: 60, special: 2 };
+        assert_eq!(Shape::from_bytes(&shape.to_bytes()), Ok(shape));
+        let c = Context::new(shape).unwrap();
+        let s = Secret::from_bytes(&c, &Secret::random(&c).to_bytes()).unwrap();
+        let keys = EvaluationKeys::new(&c, &s, &[3, 700]);
+        let sent = keys.to_bytes();
+        assert_eq!(sent.len(), 14 + 3 * EvaluationKeys::bytes_per_key(c.chain()) + 16);
+        let keys = EvaluationKeys::from_bytes(&c, &sent).unwrap();
+        let x: Vec<f64> = (0..512).map(f64::from).collect();
+        let fresh = c.encrypt(&s, &x);
+        let bytes = fresh.to_bytes();
+        assert!(bytes.len() < fresh.c0.len() * 50 / 8 + 100); // half of a ciphertext
+        let received = Ciphertext::from_bytes(&c, &bytes).unwrap();
+        let y = c.sum_of_products(&keys, &[(&received, &received)]).unwrap();
+        let y = c.rotate(&keys, &Ciphertext::from_bytes(&c, &y.to_bytes()).unwrap(), 700).unwrap();
+        let got = c.decrypt(&s, &y);
+        assert!((0..512).all(|i| (got[i] - x[(i + 700) % 512].powi(2)).abs() < 1e-2));
+    }
+
+    #[test]
+    fn damaged_bytes_are_refused() {
+        let c = Context::new(Shape { n: 1 << 10, depth: 1, scale_bits: 40, base_bits: 60, special: 1 }).unwrap();
+        let s = Secret::random(&c);
+        let ciphertext = c.encrypt(&s, &[1.0]).to_bytes();
+        let keys = EvaluationKeys::new(&c, &s, &[1]).to_bytes();
+        for (data, read) in [
+            (&ciphertext, (|c, d| Ciphertext::from_bytes(c, d).is_ok()) as fn(&Context, &[u8]) -> bool),
+            (&keys, |c, d| EvaluationKeys::from_bytes(c, d).is_ok()),
+        ] {
+            assert!(read(&c, data));
+            assert!(!read(&c, &data[..data.len() - 1]) && !read(&c, &[data.as_slice(), &[0]].concat()));
+            assert!(!read(&c, &[]) && !read(&c, &data[..6]));
+            for position in [0, 4, 5, 13] {
+                let mut bad = data.clone();
+                bad[position] ^= 0x80;
+                assert!(!read(&c, &bad), "byte {position}");
+            }
+            let mut large = data.clone();
+            large[60..67].fill(0xff); // a residue above its prime
+            assert!(!read(&c, &large));
+        }
+        let mut shape = c.chain().shape.to_bytes();
+        shape[13] = 1;
+        assert_eq!(Shape::from_bytes(&shape), Err(Malformed));
+    }
+}

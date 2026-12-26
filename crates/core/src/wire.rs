@@ -23,6 +23,14 @@ pub enum Kind {
     LinearRequest = 4,
     /// Encrypted scores.
     LinearResponse = 5,
+    /// Parameters of a computation.
+    Shape = 6,
+    /// Secret key.
+    Secret = 7,
+    /// Keys of a server.
+    EvaluationKeys = 8,
+    /// Encrypted vector.
+    Ciphertext = 9,
 }
 
 /// The bytes are not an object of the expected kind and version.

@@ -3,6 +3,8 @@
 //! Primes have at most [`MAX_BITS`] bits. That leaves room for lazy reductions in a 64-bit word, and keeps the same
 //! parameters usable by the vector instructions of every processor the engine targets.
 
+use zeroize::Zeroize;
+
 /// Largest size of a prime, in bits.
 pub const MAX_BITS: u32 = 50;
 
@@ -13,7 +15,7 @@ pub struct Modulus {
 }
 
 /// A fixed factor `w` with `floor(w * 2^64 / q)`, for fast repeated products (Shoup's method).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Zeroize)]
 pub struct Factor {
     /// The factor, in `[0, q)`.
     pub w: u64,

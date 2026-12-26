@@ -8,3 +8,4 @@ pub mod ntt;
 pub mod ring;
 pub mod sample;
 pub mod security;
+pub mod wire;

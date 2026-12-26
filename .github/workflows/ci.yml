@@ -61,3 +61,23 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: python -m pip install . pytest
       - run: python -m pytest
+
+  lattigo:
+    name: ciphertexts read by Lattigo
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: interop/lattigo/go.mod
+          cache-dependency-path: interop/lattigo/go.sum
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: python -m pip install . pytest
+      - run: test -z "$(gofmt -l .)" && go vet . && go build -o "$RUNNER_TEMP/lattigo" .
+        working-directory: interop/lattigo
+      - run: python -m pytest python/tests/test_lattigo.py
+        env:
+          CKKSML_ENGINE_LATTIGO: ${{ runner.temp }}/lattigo

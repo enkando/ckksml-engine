@@ -14,5 +14,5 @@ rayon = "1.11"
 zeroize = { version = "1.9", features = ["derive"] }
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"   # allowed only in simd.rs
 missing_docs = "warn"

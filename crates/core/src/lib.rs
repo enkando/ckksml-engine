@@ -9,4 +9,5 @@ pub mod ntt;
 pub mod ring;
 pub mod sample;
 pub mod security;
+mod simd;
 pub mod wire;

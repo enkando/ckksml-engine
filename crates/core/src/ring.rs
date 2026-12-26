@@ -61,6 +61,8 @@ impl Ring {
 /// A secret key: a uniform ternary polynomial. Erased from memory when dropped.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct SecretKey {
+    /// The whole key comes from these bytes, which are all that is stored.
+    seed: Seed,
     /// Transformed coefficients, for each prime.
     transformed: Vec<Vec<Factor>>,
 }
@@ -68,14 +70,25 @@ pub struct SecretKey {
 impl SecretKey {
     /// A new key, from the randomness of the operating system.
     pub fn random(ring: &Ring) -> Self {
-        let mut sampler = Seed::random().sampler(0);
+        Self::from_seed(ring, Seed::random())
+    }
+
+    /// The seed, as secret as the key.
+    pub fn seed(&self) -> &Seed {
+        &self.seed
+    }
+
+    /// The key of a stored seed.
+    pub fn from_seed(ring: &Ring, seed: Seed) -> Self {
+        let mut sampler = seed.sampler(0);
         let s: Zeroizing<Vec<i64>> = Zeroizing::new((0..ring.size()).map(|_| sampler.ternary()).collect());
         let transform = |table: &Ntt| {
             let mut a = Zeroizing::new(s.iter().map(|&c| table.modulus().from_signed(c)).collect::<Vec<u64>>());
             table.forward(&mut a);
             a.iter().map(|&x| table.modulus().factor(x)).collect()
         };
-        Self { transformed: ring.tables.iter().map(transform).collect() }
+        let transformed = ring.tables.iter().map(transform).collect();
+        Self { seed, transformed }
     }
 
     /// Replaces the evaluations of `a` modulo prime number `prime` by the coefficients of `a * s`.

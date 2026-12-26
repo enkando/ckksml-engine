@@ -66,7 +66,7 @@ impl Seed {
         Self(bytes)
     }
 
-    /// The bytes. Only for seeds of public polynomials.
+    /// The bytes. They are as secret as what the seed generates.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }

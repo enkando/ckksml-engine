@@ -1,0 +1,28 @@
+name: benchmark
+
+# Times the models on every backend. The machines are shared: compare the backends of one run, not two runs.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  models:
+    name: ${{ matrix.os }}, ${{ matrix.threads }} threads
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        threads: [1, 4]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: pip install . "ckksml[all-backends] @ git+https://github.com/enkando/ckksml@engine"
+      - run: grep -m1 "model name" /proc/cpuinfo || lscpu | grep "Model name"
+      - run: python benchmarks/models.py --threads ${{ matrix.threads }}

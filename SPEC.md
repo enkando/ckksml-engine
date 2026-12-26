@@ -79,7 +79,8 @@ Every implementation must agree on these choices:
 - The server follows the protocol but may study everything it receives. It never holds the secret key.
 - Decrypted CKKS results carry an error that depends on the secret key (Li and Micciancio, EUROCRYPT 2021). Results that
   leave the client need additional noise before they are shared.
-- The result reveals information about the model to the client. The engine does not hide the model from repeated queries.
+- The result reveals information about the model to the client. The engine does not hide the model from repeated
+  queries.
 - Arithmetic on secret values has no branches or memory accesses that depend on them.
 
 ## Correctness

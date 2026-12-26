@@ -63,6 +63,17 @@ it comes from. Residues take 50 bits each, so the request for one sample with 30
 Each plan has a random identifier, and data of another plan is refused. Parameters below the security level are refused
 when they are read, not only when they are planned.
 
+Every implementation must agree on these choices:
+
+- The primes are the largest ones of 50 bits that are 1 modulo `2n`.
+- Transformed polynomials hold the evaluations at `psi^(2 bitrev(i) + 1)`, where `psi` is the first
+  `g^((q - 1) / 2n)` of order `2n` for `g = 2, 3, ...`.
+- Random values come from ChaCha20 with a 64-bit counter and a 64-bit stream number, read as little-endian 64-bit words.
+  A uniform residue is the low 50 bits of a word, skipped when it is not below the prime. The coefficients of the secret
+  key are `floor(3 w / 2^64) - 1` for the words `w` of stream 0 of its seed.
+- The polynomial of feature `f` in group `g` modulo prime number `p` comes from stream
+  `(g * features + f) * primes + p` of the seed of the request.
+
 ## Threat model
 
 - The server follows the protocol but may study everything it receives. It never holds the secret key.
@@ -74,7 +85,8 @@ when they are read, not only when they are planned.
 ## Correctness
 
 - Every transform and sampler is compared with a direct, slow computation.
-- Ciphertexts will be exchanged with Lattigo and OpenFHE and decrypted by the other side.
+- A second client, written with Lattigo from the byte format (`interop/lattigo`), decrypts the requests and responses
+  of the engine, and the engine evaluates and decrypts what that client encrypts.
 - Each model must give the same predictions as its simulation in ckksml.
 - Vector implementations must give the same bits as the portable one.
 
@@ -91,6 +103,6 @@ Experimental, with no external review.
 | Serialization of keys, models, requests and responses | implemented |
 | Python package for linear models | implemented |
 | Use from ckksml, for linear models | implemented, on the `engine` branch of ckksml |
-| Comparison with Lattigo and OpenFHE | planned |
+| Exchange of ciphertexts with Lattigo, for linear models | implemented |
 | Products of ciphertexts, evaluation keys, rotations | planned |
 | Kernel models, forests, networks, nearest neighbours | planned |

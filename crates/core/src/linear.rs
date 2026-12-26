@@ -454,8 +454,8 @@ impl Client {
         Ok(Request { id: self.spec.id, seed, samples: samples.len(), values })
     }
 
-    /// Decrypts the scores, one row for each sample.
-    pub fn decrypt(&self, response: &Response) -> Result<Vec<Vec<f64>>, Error> {
+    /// Decrypts the scores, by sample and then output.
+    pub fn decrypt(&self, response: &Response) -> Result<Vec<f64>, Error> {
         let (n, features) = (self.spec.ring.size(), self.spec.lower.len());
         same_model(self.spec.id, response.id)?;
         let (kind, group_size) = layout(n, features, response.samples);
@@ -482,13 +482,12 @@ impl Client {
             plain.push(out);
         }
         let scale = self.spec.input_scale * self.spec.weight_scale;
+        let (first, second) = (&plain[0], plain.get(1));
         let score = |i: usize| {
-            let residues: Vec<u64> = plain.iter().map(|r| r[i]).collect();
-            self.spec.ring.center(&residues) as f64 / scale
+            let residues = [first[i], second.map_or(0, |r| r[i])];
+            self.spec.ring.center(&residues[..plain.len()]) as f64 / scale
         };
-        Ok((0..response.samples)
-            .map(|s| (s * self.spec.outputs..(s + 1) * self.spec.outputs).map(score).collect())
-            .collect())
+        Ok((0..response.samples * self.spec.outputs).map(score).collect())
     }
 }
 
@@ -660,11 +659,11 @@ mod tests {
             let client = plan.client();
             let response = plan.server().run(&client.encrypt(samples).unwrap()).unwrap();
             let scores = client.decrypt(&response).unwrap();
-            assert_eq!(scores.len(), samples.len());
+            assert_eq!(scores.len(), samples.len() * self.weights.len());
             let exact = |x: &[f64], k: usize| {
                 self.weights[k].iter().zip(x).map(|(w, x)| w * x).sum::<f64>() + self.intercepts[k]
             };
-            let pairs = samples.iter().zip(&scores);
+            let pairs = samples.iter().zip(scores.chunks_exact(self.weights.len()));
             pairs.flat_map(|(x, s)| s.iter().enumerate().map(|(k, s)| (s - exact(x, k)).abs())).fold(0.0, f64::max)
         }
     }
@@ -704,7 +703,7 @@ mod tests {
         let run =
             |x: &[f64]| client.decrypt(&plan.server().run(&client.encrypt(&[x.to_vec()]).unwrap()).unwrap()).unwrap();
         let (a, b) = (run(&beyond), run(&model.upper));
-        assert!(a[0].iter().zip(&b[0]).all(|(a, b)| (a - b).abs() <= 2.0 * plan.error()));
+        assert!(a.iter().zip(&b).all(|(a, b)| (a - b).abs() <= 2.0 * plan.error()));
     }
 
     #[test]
@@ -732,7 +731,7 @@ mod tests {
         assert_ne!(first.seed.as_bytes(), second.seed.as_bytes());
         let response = plan.server().run(&first).unwrap();
         let (right, wrong) = (client.decrypt(&response).unwrap(), other.decrypt(&response).unwrap());
-        assert!((right[0][0] - wrong[0][0]).abs() > 1e-3);
+        assert!((right[0] - wrong[0]).abs() > 1e-3);
     }
 
     #[test]

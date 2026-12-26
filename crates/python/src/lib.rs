@@ -2,7 +2,7 @@
 
 use ckksml_engine::linear;
 use ckksml_engine::security::Security;
-use numpy::{PyArray2, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -120,8 +120,13 @@ impl LinearClient {
 
     /// Decrypts a response into scores of shape (n_samples, n_outputs).
     fn decrypt<'py>(&self, py: Python<'py>, response: &[u8]) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let scores = py.detach(|| self.0.decrypt(&linear::Response::from_bytes(response)?)).map_err(refuse)?;
-        Ok(PyArray2::from_vec2(py, &scores)?)
+        let decrypt = || {
+            let response = linear::Response::from_bytes(response)?;
+            Ok((response.samples(), self.0.decrypt(&response)?))
+        };
+        let (samples, scores) = py.detach(decrypt).map_err(refuse)?;
+        let columns = scores.len() / samples;
+        PyArray1::from_vec(py, scores).reshape([samples, columns])
     }
 }
 

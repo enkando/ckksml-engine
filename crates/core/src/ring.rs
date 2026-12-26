@@ -13,6 +13,8 @@ pub struct Ring {
     tables: Vec<Ntt>,
     /// Inverse of the first prime modulo the second.
     lift: Option<Factor>,
+    /// The whole modulus.
+    modulus: i128,
 }
 
 impl Ring {
@@ -25,7 +27,8 @@ impl Ring {
         }
         let moduli: Vec<Modulus> = primes(MAX_BITS, 2 * n as u64, count).into_iter().map(Modulus::new).collect();
         let lift = (count == 2).then(|| moduli[1].factor(moduli[1].inv(moduli[0].value() % moduli[1].value())));
-        Some(Self { tables: moduli.into_iter().map(|m| Ntt::new(m, n)).collect(), lift })
+        let modulus = moduli.iter().map(|m| i128::from(m.value())).product();
+        Some(Self { tables: moduli.into_iter().map(|m| Ntt::new(m, n)).collect(), lift, modulus })
     }
 
     /// Number of coefficients.
@@ -40,7 +43,7 @@ impl Ring {
 
     /// The whole modulus.
     pub fn modulus(&self) -> i128 {
-        self.tables.iter().map(|t| i128::from(t.modulus().value())).product()
+        self.modulus
     }
 
     /// The integer in `[-Q/2, Q/2)` with these residues, one for each prime.
@@ -52,7 +55,7 @@ impl Ring {
             let digit = m1.mul_factor(m1.sub(residues[1], reduce_once(residues[0], m1.value())), lift);
             x += i128::from(q0) * i128::from(digit);
         }
-        let q = self.modulus();
+        let q = self.modulus;
         // subtracts q when 2x >= q, without a branch
         x - (q & !((2 * x - q) >> 127))
     }

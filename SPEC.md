@@ -104,8 +104,8 @@ Every implementation must agree on these choices:
   leave the client need additional noise before they are shared.
 - The result reveals information about the model to the client. The engine does not hide the model from repeated
   queries.
-- Arithmetic on secret values has no branches or memory accesses that depend on them. Memory that held a secret, a
-  message or an error is erased.
+- Arithmetic on secret values has no branches or memory accesses that depend on them. The engine
+  erases the memory in which it held a secret, a message or an error.
 
 ## Correctness
 

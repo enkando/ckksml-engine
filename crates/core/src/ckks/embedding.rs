@@ -5,11 +5,15 @@
 
 use std::f64::consts::PI;
 
+use zeroize::{DefaultIsZeroes, Zeroizing};
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Complex {
     re: f64,
     im: f64,
 }
+
+impl DefaultIsZeroes for Complex {}
 
 impl Complex {
     #[inline(always)]
@@ -68,7 +72,7 @@ impl Embedding {
     /// The real coefficients of the polynomial with these slots, times `scale`. Missing slots are zero.
     pub fn coefficients(&self, slots: &[f64], scale: f64) -> Vec<f64> {
         assert!(slots.len() <= self.slots, "too many values for the slots");
-        let mut v = vec![Complex::default(); self.slots];
+        let mut v = Zeroizing::new(vec![Complex::default(); self.slots]);
         v.iter_mut().zip(slots).for_each(|(c, &x)| c.re = x);
         let mut half = self.slots / 2;
         while half > 0 {
@@ -92,7 +96,7 @@ impl Embedding {
     pub fn slot_values(&self, coefficients: &[f64], scale: f64) -> Vec<f64> {
         assert_eq!(coefficients.len(), 2 * self.slots);
         let (re, im) = coefficients.split_at(self.slots);
-        let mut v: Vec<Complex> = re.iter().zip(im).map(|(&re, &im)| Complex { re, im }).collect();
+        let mut v = Zeroizing::new(re.iter().zip(im).map(|(&re, &im)| Complex { re, im }).collect::<Vec<_>>());
         Self::reorder(&mut v);
         let mut half = 1;
         while half < self.slots {

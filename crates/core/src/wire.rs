@@ -114,7 +114,7 @@ impl<'a> Reader<'a> {
     /// The next `count` floating-point numbers.
     pub fn floats(&mut self, count: usize) -> Result<Vec<f64>, Malformed> {
         let raw = self.bytes(count.checked_mul(8).ok_or(Malformed)?)?;
-        Ok(raw.chunks_exact(8).map(|b| f64::from_le_bytes(b.try_into().expect("eight bytes"))).collect())
+        Ok(raw.as_chunks().0.iter().map(|&b| f64::from_le_bytes(b)).collect())
     }
 
     /// The next `count` residues, below `2^MAX_BITS`.

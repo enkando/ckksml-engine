@@ -27,6 +27,7 @@ use crate::modulus::{Factor, Modulus};
 use crate::ring::{Ring, SecretKey};
 use crate::sample::{SIGMA, Seed};
 use crate::security::Security;
+use crate::wire::{Kind, Malformed, Reader, Writer};
 
 /// Ring sizes and number of primes, from the cheapest.
 const RINGS: [(usize, usize); 4] = [(1 << 11, 1), (1 << 12, 1), (1 << 12, 2), (1 << 13, 2)];
@@ -57,6 +58,12 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl From<Malformed> for Error {
+    fn from(_: Malformed) -> Self {
+        Self::Invalid("the bytes are damaged or belong to another kind of object or version")
+    }
+}
+
 /// How samples are placed in polynomials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout {
@@ -69,22 +76,19 @@ pub enum Layout {
 /// A linear model with everything decided for its encrypted evaluation.
 #[derive(Clone, Debug)]
 pub struct Plan {
-    ring: Ring,
-    lower: Vec<f64>,
-    upper: Vec<f64>,
-    input_scale: f64,
-    weight_scale: f64,
+    spec: Spec,
     /// Scaled weights, one row for each output.
     weights: Vec<Vec<i64>>,
     intercepts: Vec<i128>,
     error: f64,
 }
 
-/// Encrypts samples and decrypts scores. Holds the secret key and nothing about the model except its input ranges and
-/// scales.
-pub struct Client {
+/// What clients need to know about a model: the parameters, the input ranges and the scales. It is public.
+#[derive(Clone, Debug)]
+pub struct Spec {
+    id: Id,
     ring: Ring,
-    key: SecretKey,
+    security: Security,
     lower: Vec<f64>,
     upper: Vec<f64>,
     outputs: usize,
@@ -92,10 +96,23 @@ pub struct Client {
     weight_scale: f64,
 }
 
+/// Identifies a plan in requests and responses, so that data of another model is refused. It is random: a digest of the
+/// weights would let clients test guesses of the model.
+type Id = [u8; 16];
+
+/// Encrypts samples and decrypts scores. Holds the secret key and the public description of the model.
+pub struct Client {
+    spec: Spec,
+    key: SecretKey,
+}
+
 /// Evaluates the model on encrypted samples. Holds no key.
 pub struct Server {
-    ring: Ring,
-    features: usize,
+    spec: Spec,
+    /// Scaled weights by output and then feature, as stored.
+    scaled_weights: Vec<i64>,
+    /// Scaled intercepts by output, as stored.
+    scaled_intercepts: Vec<i128>,
     /// For each prime, the weights by output and then feature.
     weights: Vec<Vec<Factor>>,
     /// For each prime, the intercepts by output.
@@ -105,6 +122,7 @@ pub struct Server {
 /// Encrypted samples.
 #[derive(Clone)]
 pub struct Request {
+    id: Id,
     seed: Seed,
     samples: usize,
     /// For each prime, the values by sample and then feature.
@@ -114,6 +132,7 @@ pub struct Request {
 /// Encrypted scores.
 #[derive(Clone)]
 pub struct Response {
+    id: Id,
     samples: usize,
     /// For each prime, transformed polynomials by output and then group of samples.
     masks: Vec<Vec<u64>>,
@@ -183,11 +202,16 @@ impl Plan {
                 continue;
             }
             return Ok(Self {
-                ring,
-                lower: lower.to_vec(),
-                upper: upper.to_vec(),
-                input_scale,
-                weight_scale,
+                spec: Spec {
+                    id: new_id(),
+                    ring,
+                    security,
+                    lower: lower.to_vec(),
+                    upper: upper.to_vec(),
+                    outputs: weights.len(),
+                    input_scale,
+                    weight_scale,
+                },
                 weights: scaled.iter().map(|w| w.iter().map(|x| (x * weight_scale).round() as i64).collect()).collect(),
                 intercepts: shifted.iter().map(|b| (b * input_scale * weight_scale).round() as i128).collect(),
                 error,
@@ -198,12 +222,12 @@ impl Plan {
 
     /// Coefficients of the ring.
     pub fn ring_size(&self) -> usize {
-        self.ring.size()
+        self.spec.ring.size()
     }
 
     /// Bits of the modulus.
     pub fn modulus_bits(&self) -> u32 {
-        128 - self.ring.modulus().leading_zeros()
+        128 - self.spec.ring.modulus().leading_zeros()
     }
 
     /// Bound on the difference between the decrypted scores and the exact ones.
@@ -211,33 +235,144 @@ impl Plan {
         self.error
     }
 
+    /// The public description for clients.
+    pub fn spec(&self) -> &Spec {
+        &self.spec
+    }
+
     /// A client with a new secret key.
     pub fn client(&self) -> Client {
-        Client {
-            ring: self.ring.clone(),
-            key: SecretKey::random(&self.ring),
-            lower: self.lower.clone(),
-            upper: self.upper.clone(),
-            outputs: self.weights.len(),
-            input_scale: self.input_scale,
-            weight_scale: self.weight_scale,
-        }
+        self.spec.client()
     }
 
     /// The server of this model.
     pub fn server(&self) -> Server {
-        let moduli = || self.ring.tables().iter().map(|t| t.modulus());
-        Server {
-            ring: self.ring.clone(),
-            features: self.lower.len(),
-            weights: moduli()
-                .map(|m| self.weights.iter().flatten().map(|&w| m.factor(m.from_signed(w))).collect())
-                .collect(),
-            intercepts: moduli()
-                .map(|m| self.intercepts.iter().map(|b| b.rem_euclid(i128::from(m.value())) as u64).collect())
-                .collect(),
-        }
+        Server::new(self.spec.clone(), self.weights.iter().flatten().copied().collect(), self.intercepts.clone())
     }
+}
+
+impl Spec {
+    /// A client with a new secret key.
+    pub fn client(&self) -> Client {
+        self.client_with(Seed::random())
+    }
+
+    fn client_with(&self, seed: Seed) -> Client {
+        Client { spec: self.clone(), key: SecretKey::from_seed(&self.ring, seed) }
+    }
+
+    fn write(&self, out: &mut Writer) {
+        out.bytes(&self.id).bytes(&[self.security as u8, self.ring.tables().len() as u8]).number(self.ring.size());
+        out.number(self.lower.len()).number(self.outputs).floats(&[self.input_scale, self.weight_scale]);
+        out.floats(&self.lower).floats(&self.upper);
+    }
+
+    fn read(data: &mut Reader) -> Result<Self, Error> {
+        let id = data.array()?;
+        let [security, primes] = data.array()?;
+        let security =
+            [Security::Bits128, Security::Bits192, Security::Bits256].into_iter().find(|&s| s as u8 == security);
+        let (n, features, outputs) = (data.number()?, data.number()?, data.number()?);
+        let scales = data.floats(2)?;
+        let (lower, upper) = (data.floats(features)?, data.floats(features)?);
+        let ring = security.filter(|_| (1..=2).contains(&primes)).and_then(|s| Ring::new(n, primes.into(), s));
+        let (Some(security), Some(ring)) = (security, ring) else {
+            return Err(Error::Invalid("the parameters are not secure or not supported"));
+        };
+        let ranges = lower.iter().zip(&upper).all(|(l, u)| l.is_finite() && u.is_finite() && l <= u);
+        let scaled = scales[0] <= MAX_SCALED && scales.iter().all(|s| s.is_finite() && *s >= 1.0);
+        if features == 0 || outputs == 0 || !ranges || !scaled {
+            return Err(Malformed.into());
+        }
+        Ok(Self { id, ring, security, lower, upper, outputs, input_scale: scales[0], weight_scale: scales[1] })
+    }
+
+    /// The bytes to send to clients.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Writer::new(Kind::LinearSpec);
+        self.write(&mut out);
+        out.finish()
+    }
+
+    /// Reads [`Spec::to_bytes`]. Insecure parameters are refused.
+    pub fn from_bytes(data: &[u8]) -> Result<Self, Error> {
+        let mut data = Reader::new(data, Kind::LinearSpec)?;
+        let spec = Self::read(&mut data)?;
+        data.finish()?;
+        Ok(spec)
+    }
+}
+
+impl Request {
+    /// Number of samples.
+    pub fn samples(&self) -> usize {
+        self.samples
+    }
+
+    /// The bytes to send to the server.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Writer::new(Kind::LinearRequest);
+        out.bytes(&self.id).bytes(self.seed.as_bytes()).number(self.samples);
+        write_residues(&mut out, &self.values);
+        out.finish()
+    }
+
+    /// Reads [`Request::to_bytes`].
+    pub fn from_bytes(data: &[u8]) -> Result<Self, Error> {
+        let mut data = Reader::new(data, Kind::LinearRequest)?;
+        let (id, seed, samples) = (data.array()?, Seed::from_bytes(data.array()?), data.number()?);
+        let values = read_residues(&mut data)?;
+        data.finish()?;
+        Ok(Self { id, seed, samples, values })
+    }
+}
+
+impl Response {
+    /// Number of samples.
+    pub fn samples(&self) -> usize {
+        self.samples
+    }
+
+    /// The bytes to send to the client.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Writer::new(Kind::LinearResponse);
+        out.bytes(&self.id).number(self.samples);
+        write_residues(&mut out, &self.masks);
+        write_residues(&mut out, &self.values);
+        out.finish()
+    }
+
+    /// Reads [`Response::to_bytes`].
+    pub fn from_bytes(data: &[u8]) -> Result<Self, Error> {
+        let mut data = Reader::new(data, Kind::LinearResponse)?;
+        let (id, samples) = (data.array()?, data.number()?);
+        let (masks, values) = (read_residues(&mut data)?, read_residues(&mut data)?);
+        data.finish()?;
+        Ok(Self { id, samples, masks, values })
+    }
+}
+
+/// Appends lists of residues, one for each prime and all of the same length.
+fn write_residues(out: &mut Writer, x: &[Vec<u64>]) {
+    out.bytes(&[x.len() as u8]).number(x[0].len());
+    x.iter().for_each(|x| {
+        out.residues(x);
+    });
+}
+
+fn read_residues(data: &mut Reader) -> Result<Vec<Vec<u64>>, Malformed> {
+    let [primes] = data.array()?;
+    let count = data.number()?;
+    if !(1..=2).contains(&primes) {
+        return Err(Malformed);
+    }
+    (0..primes).map(|_| data.residues(count)).collect()
+}
+
+fn new_id() -> Id {
+    let mut id = Id::default();
+    id.copy_from_slice(&Seed::random().as_bytes()[..size_of::<Id>()]);
+    id
 }
 
 /// The layout for a request, and how many samples share one polynomial for each output.
@@ -251,9 +386,26 @@ fn stream(group: usize, features: usize, feature: usize, primes: usize, prime: u
 }
 
 impl Client {
+    /// The bytes to store. They hold the secret key: anyone who reads them can decrypt.
+    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
+        let mut out = Writer::new(Kind::LinearClient);
+        out.bytes(self.key.seed().as_bytes());
+        self.spec.write(&mut out);
+        Zeroizing::new(out.finish())
+    }
+
+    /// Reads [`Client::to_bytes`].
+    pub fn from_bytes(data: &[u8]) -> Result<Self, Error> {
+        let mut data = Reader::new(data, Kind::LinearClient)?;
+        let seed = Seed::from_bytes(data.array()?);
+        let spec = Spec::read(&mut data)?;
+        data.finish()?;
+        Ok(spec.client_with(seed))
+    }
+
     /// Encrypts samples, clipping each feature to its range.
     pub fn encrypt(&self, samples: &[Vec<f64>]) -> Result<Request, Error> {
-        let (n, features) = (self.ring.size(), self.lower.len());
+        let (n, features) = (self.spec.ring.size(), self.spec.lower.len());
         if samples.is_empty() || samples.iter().any(|x| x.len() != features) {
             return Err(Error::Invalid("every sample needs one value for each feature of the model"));
         }
@@ -267,24 +419,24 @@ impl Client {
                 .iter()
                 .flat_map(|x| x.iter().enumerate())
                 .map(|(f, &x)| {
-                    let half = self.upper[f] / 2.0 - self.lower[f] / 2.0;
-                    let middle = f64::midpoint(self.lower[f], self.upper[f]);
+                    let half = self.spec.upper[f] / 2.0 - self.spec.lower[f] / 2.0;
+                    let middle = f64::midpoint(self.spec.lower[f], self.spec.upper[f]);
                     let u = if half > 0.0 { ((x - middle) / half).clamp(-1.0, 1.0) } else { 0.0 };
-                    (u * self.input_scale).round() as i64 + errors.gaussian()
+                    (u * self.spec.input_scale).round() as i64 + errors.gaussian()
                 })
                 .collect(),
         );
         let (kind, group_size) = layout(n, features, samples.len());
-        let primes = self.ring.tables().len();
+        let primes = self.spec.ring.tables().len();
         let mut values = Vec::with_capacity(primes);
-        for (p, table) in self.ring.tables().iter().enumerate() {
+        for (p, table) in self.spec.ring.tables().iter().enumerate() {
             let m = table.modulus();
             let mut b: Vec<u64> = scaled.iter().map(|&x| m.from_signed(x)).collect();
             let mut a = Zeroizing::new(vec![0; n]);
             for (g, rows) in b.chunks_mut(group_size * features).enumerate() {
                 for f in 0..if kind == Layout::Samples { 1 } else { features } {
                     seed.sampler(stream(g, features, f, primes, p)).uniform(m, &mut a);
-                    self.key.multiply(&self.ring, p, &mut a);
+                    self.key.multiply(&self.spec.ring, p, &mut a);
                     match kind {
                         Layout::Samples => rows.iter_mut().zip(a.iter()).for_each(|(x, &y)| *x = m.sub(*x, y)),
                         Layout::Features => {
@@ -296,40 +448,44 @@ impl Client {
             }
             values.push(b);
         }
-        Ok(Request { seed, samples: samples.len(), values })
+        Ok(Request { id: self.spec.id, seed, samples: samples.len(), values })
     }
 
     /// Decrypts the scores, one row for each sample.
     pub fn decrypt(&self, response: &Response) -> Result<Vec<Vec<f64>>, Error> {
-        let (n, features) = (self.ring.size(), self.lower.len());
+        let (n, features) = (self.spec.ring.size(), self.spec.lower.len());
+        same_model(self.spec.id, response.id)?;
         let (kind, group_size) = layout(n, features, response.samples);
         let groups = response.samples.div_ceil(group_size.max(1));
-        let size = |count: usize| count.checked_mul(self.outputs).ok_or(Error::Invalid("the response is too large"));
+        let size =
+            |count: usize| count.checked_mul(self.spec.outputs).ok_or(Error::Invalid("the response is too large"));
         let expected = [size(groups.saturating_mul(n))?, size(response.samples)?];
-        check(&self.ring, &[(&response.masks, expected[0]), (&response.values, expected[1])], response.samples)?;
-        let mut plain: Vec<Zeroizing<Vec<u64>>> = Vec::with_capacity(self.ring.tables().len());
-        for (p, table) in self.ring.tables().iter().enumerate() {
+        check(&self.spec.ring, &[(&response.masks, expected[0]), (&response.values, expected[1])], response.samples)?;
+        let mut plain: Vec<Zeroizing<Vec<u64>>> = Vec::with_capacity(self.spec.ring.tables().len());
+        for (p, table) in self.spec.ring.tables().iter().enumerate() {
             let m = table.modulus();
             let mut out = Zeroizing::new(response.values[p].clone());
             for (i, mask) in response.masks[p].chunks_exact(n).enumerate() {
                 let (output, group) = (i / groups, i % groups);
                 let mut a = Zeroizing::new(mask.to_vec());
-                self.key.multiply(&self.ring, p, &mut a);
+                self.key.multiply(&self.spec.ring, p, &mut a);
                 let first = group * group_size;
                 for s in first..response.samples.min(first + group_size) {
                     let position = if kind == Layout::Samples { s * features } else { s - first };
-                    let x = &mut out[s * self.outputs + output];
+                    let x = &mut out[s * self.spec.outputs + output];
                     *x = m.add(*x, a[position]);
                 }
             }
             plain.push(out);
         }
-        let scale = self.input_scale * self.weight_scale;
+        let scale = self.spec.input_scale * self.spec.weight_scale;
         let score = |i: usize| {
             let residues: Vec<u64> = plain.iter().map(|r| r[i]).collect();
-            self.ring.center(&residues) as f64 / scale
+            self.spec.ring.center(&residues) as f64 / scale
         };
-        Ok((0..response.samples).map(|s| (s * self.outputs..(s + 1) * self.outputs).map(score).collect()).collect())
+        Ok((0..response.samples)
+            .map(|s| (s * self.spec.outputs..(s + 1) * self.spec.outputs).map(score).collect())
+            .collect())
     }
 }
 
@@ -344,17 +500,60 @@ fn check(ring: &Ring, parts: &[(&Vec<Vec<u64>>, usize)], samples: usize) -> Resu
     if valid { Ok(()) } else { Err(Error::Invalid("the encrypted data does not match the model")) }
 }
 
+/// Refuses data of another model.
+fn same_model(ours: Id, theirs: Id) -> Result<(), Error> {
+    if ours == theirs { Ok(()) } else { Err(Error::Invalid("the encrypted data belongs to another model")) }
+}
+
 impl Server {
+    fn new(spec: Spec, scaled_weights: Vec<i64>, scaled_intercepts: Vec<i128>) -> Self {
+        let moduli = || spec.ring.tables().iter().map(|t| t.modulus());
+        let weights = moduli().map(|m| scaled_weights.iter().map(|&w| m.factor(m.from_signed(w))).collect()).collect();
+        let residues = |m: Modulus| scaled_intercepts.iter().map(move |b| b.rem_euclid(i128::from(m.value())) as u64);
+        let intercepts = moduli().map(|m| residues(m).collect()).collect();
+        Self { weights, intercepts, spec, scaled_weights, scaled_intercepts }
+    }
+
+    /// The bytes to store. They hold the model.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Writer::new(Kind::LinearServer);
+        self.spec.write(&mut out);
+        self.scaled_weights.iter().for_each(|w| {
+            out.bytes(&w.to_le_bytes());
+        });
+        self.scaled_intercepts.iter().for_each(|b| {
+            out.bytes(&b.to_le_bytes());
+        });
+        out.finish()
+    }
+
+    /// Reads [`Server::to_bytes`].
+    pub fn from_bytes(data: &[u8]) -> Result<Self, Error> {
+        let mut data = Reader::new(data, Kind::LinearServer)?;
+        let spec = Spec::read(&mut data)?;
+        let count = spec.outputs.checked_mul(spec.lower.len()).ok_or(Malformed)?;
+        let weights = data.bytes(count.checked_mul(8).ok_or(Malformed)?)?.as_chunks().0;
+        let weights: Vec<i64> = weights.iter().map(|&b| i64::from_le_bytes(b)).collect();
+        let intercepts = data.bytes(spec.outputs.checked_mul(16).ok_or(Malformed)?)?.as_chunks().0;
+        let intercepts = intercepts.iter().map(|&b| i128::from_le_bytes(b)).collect();
+        data.finish()?;
+        if weights.iter().any(|w| w.unsigned_abs() > MAX_SCALED as u64) {
+            return Err(Malformed.into());
+        }
+        Ok(Self::new(spec, weights, intercepts))
+    }
+
     /// Computes the encrypted scores of the encrypted samples.
     pub fn run(&self, request: &Request) -> Result<Response, Error> {
-        let (n, features, samples) = (self.ring.size(), self.features, request.samples);
+        let (n, features, samples) = (self.spec.ring.size(), self.spec.lower.len(), request.samples);
+        same_model(self.spec.id, request.id)?;
         let expected = samples.checked_mul(features).ok_or(Error::Invalid("the request is too large"))?;
-        check(&self.ring, &[(&request.values, expected)], samples)?;
+        check(&self.spec.ring, &[(&request.values, expected)], samples)?;
         let (kind, group_size) = layout(n, features, samples);
         let groups = samples.div_ceil(group_size);
-        let primes = self.ring.tables().len();
-        let mut response = Response { samples, masks: Vec::new(), values: Vec::new() };
-        for (p, table) in self.ring.tables().iter().enumerate() {
+        let primes = self.spec.ring.tables().len();
+        let mut response = Response { id: self.spec.id, samples, masks: Vec::new(), values: Vec::new() };
+        for (p, table) in self.spec.ring.tables().iter().enumerate() {
             let m = table.modulus();
             let rows = || self.weights[p].chunks_exact(features);
             let scores = request.values[p]
@@ -542,6 +741,8 @@ mod tests {
         assert!(client.encrypt(&[]).is_err());
         assert!(client.encrypt(&[vec![0.0; 3]]).is_err());
         assert!(client.encrypt(&[vec![f64::NAN; 4]]).is_err());
+        let elsewhere = model.plan(1e-6).unwrap();
+        assert!(elsewhere.server().run(&client.encrypt(&model.samples(2)).unwrap()).is_err());
         let good = client.encrypt(&model.samples(2)).unwrap();
         let change = |f: &dyn Fn(&mut Request)| {
             let mut bad = good.clone();
@@ -571,5 +772,66 @@ mod tests {
         assert!(plan(vec![1.0], 2.0, 1e-3).is_err());
         assert!(plan(vec![1.0], 0.0, 0.0).is_err());
         assert!(plan(vec![1.0], 0.0, f64::NAN).is_err());
+    }
+
+    #[test]
+    fn stored_and_sent_objects_give_the_same_scores() {
+        for (features, outputs, samples, precision) in [(30, 1, 1, 1e-2), (7, 3, 700, 1e-6)] {
+            let model = Model::new(features, outputs);
+            let plan = model.plan(precision).unwrap();
+            let x = model.samples(samples);
+            let client = Spec::from_bytes(&plan.spec().to_bytes()).unwrap().client();
+            let request = client.encrypt(&x).unwrap();
+            let server = Server::from_bytes(&plan.server().to_bytes()).unwrap();
+            let response = server.run(&Request::from_bytes(&request.to_bytes()).unwrap()).unwrap();
+            let same_client = Client::from_bytes(&client.to_bytes()).unwrap();
+            let scores = same_client.decrypt(&Response::from_bytes(&response.to_bytes()).unwrap()).unwrap();
+            let direct = client.decrypt(&plan.server().run(&request).unwrap()).unwrap();
+            assert_eq!(scores, direct);
+        }
+    }
+
+    #[test]
+    fn requests_are_small() {
+        let model = Model::new(30, 1);
+        let client = model.plan(1e-6).unwrap().client();
+        // 30 values of 100 bits, a seed, the identification of the model and the sizes
+        assert_eq!(client.encrypt(&model.samples(1)).unwrap().to_bytes().len(), 6 + 16 + 32 + 8 + 9 + 2 * 188);
+    }
+
+    #[test]
+    fn damaged_bytes_never_panic() {
+        let model = Model::new(5, 2);
+        let plan = model.plan(1e-6).unwrap();
+        let (client, server) = (plan.client(), plan.server());
+        let request = client.encrypt(&model.samples(3)).unwrap();
+        let response = server.run(&request).unwrap();
+        let objects = [
+            plan.spec().to_bytes(),
+            client.to_bytes().to_vec(),
+            server.to_bytes(),
+            request.to_bytes(),
+            response.to_bytes(),
+        ];
+        let read = |kind: usize, data: &[u8]| match kind {
+            0 => Spec::from_bytes(data).is_ok(),
+            1 => Client::from_bytes(data).is_ok(),
+            2 => Server::from_bytes(data).is_ok(),
+            3 => Request::from_bytes(data).is_ok_and(|r| server.run(&r).is_ok()),
+            _ => Response::from_bytes(data).is_ok_and(|r| client.decrypt(&r).is_ok()),
+        };
+        for (kind, data) in objects.iter().enumerate() {
+            assert!(read(kind, data));
+            let step = data.len().div_ceil(60);
+            assert!((0..data.len()).step_by(step).all(|cut| !read(kind, &data[..cut])));
+            assert!(!read(kind, &[data.as_slice(), &[0]].concat()));
+            for i in (0..data.len().min(140)).chain((140..data.len()).step_by(step)) {
+                for flip in [0x01, 0x80, 0xff] {
+                    let mut bad = data.clone();
+                    bad[i] ^= flip;
+                    read(kind, &bad); // may be refused or not, but must return
+                }
+            }
+        }
     }
 }

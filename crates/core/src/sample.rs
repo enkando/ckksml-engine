@@ -85,14 +85,18 @@ pub struct Sampler(ChaCha20Rng);
 impl Sampler {
     /// Uniform values modulo `m`. The same seed gives the same values on every platform.
     pub fn uniform(&mut self, m: Modulus, out: &mut [u64]) {
-        let mask = u64::MAX >> (64 - m.bits());
-        for x in out {
-            *x = loop {
-                let candidate = self.0.next_u64() & mask;
-                if candidate < m.value() {
-                    break candidate;
-                }
-            };
+        let (mask, q) = (u64::MAX >> (64 - m.bits()), m.value());
+        let mut bytes = [0; 2048];
+        let mut filled = 0;
+        while filled < out.len() {
+            let wanted = (out.len() - filled).min(bytes.len() / 8);
+            self.0.fill_bytes(&mut bytes[..8 * wanted]);
+            for &word in bytes[..8 * wanted].as_chunks().0 {
+                // a refused candidate is overwritten by the next one
+                let candidate = u64::from_le_bytes(word) & mask;
+                out[filled] = candidate;
+                filled += usize::from(candidate < q);
+            }
         }
     }
 
@@ -161,6 +165,10 @@ mod tests {
         let mean = a.iter().map(|&x| x as f64).sum::<f64>() / 4096.0 / m.value() as f64;
         assert!((mean - 0.5).abs() < 5.0 / (12.0_f64 * 4096.0).sqrt());
         assert_eq!(a, draw(3, 0));
+        // the values below q among the words of the stream, in order
+        let mut words = ChaCha20Rng::from_seed([3; 32]);
+        let candidates = std::iter::from_fn(|| Some(words.next_u64() & ((1 << 50) - 1)));
+        assert_eq!(a, candidates.filter(|&x| x < m.value()).take(4096).collect::<Vec<u64>>());
         assert_ne!(a, draw(3, 1));
         assert_ne!(a, draw(4, 0));
     }

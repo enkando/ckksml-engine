@@ -6,7 +6,7 @@
 //! integers, and floating-point vectors when the processor has fused multiply-add.
 
 use crate::modulus::{Factor, Modulus, reduce_once};
-use crate::simd::{self, Factors, Kernel, LANES, Lanes, Prime};
+use crate::simd::{self, Factors, Kernel, LANES, Lanes, Prime, Sink};
 
 /// Transform tables for one modulus and one ring size.
 #[derive(Clone, Debug)]
@@ -37,13 +37,14 @@ impl Ntt {
         };
         let n_inverse = modulus.inv(n as u64);
         let (roots, inverse_roots) = (table(psi), table(modulus.inv(psi)));
-        let vector = (simd::available() && n >= Vector::MIN_SIZE).then(|| Vector {
+        let vector = (simd::instructions().is_some() && n >= Vector::MIN_SIZE).then(|| Vector {
+            modulus,
             q: Prime::new(modulus.value()),
             roots: Factors::new(roots.iter().map(|f| f.w), Prime::new(modulus.value())),
             last: Vector::blocks(&roots, modulus),
             inverse_roots: Factors::new(inverse_roots.iter().map(|f| f.w), Prime::new(modulus.value())),
             first: Vector::blocks(&inverse_roots, modulus),
-            n_inverse: n_inverse as f64,
+            n_inverse,
         });
         Self { modulus, roots, inverse_roots, n_inverse: modulus.factor(n_inverse), vector }
     }
@@ -62,9 +63,20 @@ impl Ntt {
     pub fn forward(&self, a: &mut [u64]) {
         assert_eq!(a.len(), self.size());
         match &self.vector {
-            Some(v) => drop(simd::run(Forward(v, a, &mut vec![0.0; a.len()]))),
+            Some(v) => simd::run(Forward(v, a, &mut vec![0.0; a.len()])),
             None => self.forward_integers(a),
         }
+    }
+
+    /// The version with vectors, when the processor can run it.
+    pub(crate) fn vector(&self) -> Option<&Vector> {
+        self.vector.as_ref()
+    }
+
+    /// Goes back to integers, to test them.
+    #[cfg(test)]
+    pub(crate) fn without_vectors(&mut self) {
+        self.vector = None;
     }
 
     fn forward_integers(&self, a: &mut [u64]) {
@@ -91,7 +103,7 @@ impl Ntt {
     pub fn inverse(&self, a: &mut [u64]) {
         assert_eq!(a.len(), self.size());
         match &self.vector {
-            Some(v) => drop(simd::run(Inverse(v, a, &mut vec![0.0; a.len()]))),
+            Some(v) => simd::run(Inverse(v, a, &mut vec![0.0; a.len()], 1)),
             None => self.inverse_integers(a),
         }
     }
@@ -118,7 +130,8 @@ impl Ntt {
 
 /// Tables of the version with vectors.
 #[derive(Clone, Debug)]
-struct Vector {
+pub(crate) struct Vector {
+    modulus: Modulus,
     q: Prime,
     roots: Factors,
     /// Factors of the last three layers of the transform, see [`Vector::blocks`].
@@ -126,15 +139,12 @@ struct Vector {
     inverse_roots: Factors,
     /// Factors of the first three layers of the inverse.
     first: Vec<Block>,
-    n_inverse: f64,
+    n_inverse: u64,
 }
 
 /// Factors for [`LANES`] groups of 8 consecutive values: one for the layer that pairs values 4 positions apart, two for
 /// 2 positions and four for neighbours, for each group.
-type Block = [(Lanes, Lanes); 7];
-
-/// Values of [`LANES`] groups of 8 consecutive positions, by position in the group.
-type Groups = [Lanes; 8];
+type Block = [([f64; LANES], [f64; LANES]); 7];
 
 impl Vector {
     const MIN_SIZE: usize = 8 * LANES;
@@ -147,150 +157,193 @@ impl Vector {
                 let width = [1, 2, 2, 4, 4, 4, 4][k];
                 let w =
                     std::array::from_fn(|i| roots[width * groups + width * (b * LANES + i) + k + 1 - width].w as f64);
-                (Lanes::from_array(w), Lanes::from_array(w.map(|w: f64| w / q)))
+                (w, w.map(|w: f64| w / q))
             })
         };
         (0..groups / LANES).map(block).collect()
     }
 }
 
-#[inline(always)]
-fn transposed(x: [[f64; 8]; LANES]) -> Groups {
-    std::array::from_fn(|j| Lanes::from_array(std::array::from_fn(|i| x[i][j])))
-}
-
-#[inline(always)]
-fn restored(x: [[u64; LANES]; 8], out: &mut [u64; 8 * LANES]) {
-    for (i, group) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-        *group = std::array::from_fn(|j| x[j][i]);
-    }
-}
-
-struct Forward<'a>(&'a Vector, &'a mut [u64], &'a mut [f64]);
-
-impl Kernel for Forward<'_> {
-    /// Values are at most 2.6 q in absolute value before each pair of layers.
+impl Vector {
+    /// Transforms values of at most 2.6 q in absolute value. `sink` receives consecutive blocks of the result, with
+    /// their number; its values are at most 3.8 q.
     #[inline(always)]
-    fn call(self) {
-        let Self(v, a, x) = self;
-        let (n, q) = (a.len(), v.q);
-        for (x, a) in x.as_chunks_mut().0.iter_mut().zip(a.as_chunks().0) {
-            *x = Lanes::from_residues(a).to_array();
-        }
+    pub(crate) fn forward<L: Lanes>(&self, x: &mut [f64], mut sink: impl Sink<[L; 8]>) {
+        // values are at most 2.6 q before each pair of layers
+        let (n, q) = (x.len(), self.q.splat::<L>());
         let (mut blocks, mut size) = (1, n);
         if (n / 8).trailing_zeros() % 2 == 1 {
-            let (w, quotient) = v.roots.one(1);
+            let w = self.roots.one(1);
             let (low, high) = x.split_at_mut(n / 2);
             for (a, b) in low.as_chunks_mut().0.iter_mut().zip(high.as_chunks_mut().0) {
-                let (u, t) = (Lanes::load(a), Lanes::load(b).mul_factor(w, quotient, q));
-                (*a, *b) = (u.add(t).to_array(), u.sub(t).to_array());
+                let (u, t) = (L::load(a), L::load(b).mul_factor(w, q));
+                u.add(t).store(a);
+                u.sub(t).store(b);
             }
             (blocks, size) = (2, n / 2);
         }
         while size > 8 {
             // two layers at once
             for (i, block) in x.chunks_exact_mut(size).enumerate() {
-                let (w1, q1) = v.roots.one(blocks + i);
-                let (w2, q2) = v.roots.one(2 * (blocks + i));
-                let (w3, q3) = v.roots.one(2 * (blocks + i) + 1);
+                let w1 = self.roots.one(blocks + i);
+                let w2 = self.roots.one(2 * (blocks + i));
+                let w3 = self.roots.one(2 * (blocks + i) + 1);
                 let (low, high) = block.split_at_mut(size / 2);
                 let ((x0, x1), (x2, x3)) = (low.split_at_mut(size / 4), high.split_at_mut(size / 4));
                 let low = x0.as_chunks_mut().0.iter_mut().zip(x1.as_chunks_mut().0);
                 let high = x2.as_chunks_mut().0.iter_mut().zip(x3.as_chunks_mut().0);
                 for ((x0, x1), (x2, x3)) in low.zip(high) {
-                    let (a0, a1) = (Lanes::load(x0).reduce(q), Lanes::load(x1).reduce(q));
-                    let (t2, t3) = (Lanes::load(x2).mul_factor(w1, q1, q), Lanes::load(x3).mul_factor(w1, q1, q));
+                    let (a0, a1) = (L::load(x0).reduce(q), L::load(x1).reduce(q));
+                    let (t2, t3) = (L::load(x2).mul_factor(w1, q), L::load(x3).mul_factor(w1, q));
                     let (b0, b2) = (a0.add(t2), a0.sub(t2));
-                    let (b1, b3) = (a1.add(t3).mul_factor(w2, q2, q), a1.sub(t3).mul_factor(w3, q3, q));
-                    (*x0, *x1) = (b0.add(b1).to_array(), b0.sub(b1).to_array());
-                    (*x2, *x3) = (b2.add(b3).to_array(), b2.sub(b3).to_array());
+                    let (b1, b3) = (a1.add(t3).mul_factor(w2, q), a1.sub(t3).mul_factor(w3, q));
+                    b0.add(b1).store(x0);
+                    b0.sub(b1).store(x1);
+                    b2.add(b3).store(x2);
+                    b2.sub(b3).store(x3);
                 }
             }
             blocks *= 4;
             size /= 4;
         }
-        for ((x, out), w) in x.as_chunks::<8>().0.as_chunks::<LANES>().0.iter().zip(a.as_chunks_mut().0).zip(&v.last) {
-            let mut x = transposed(*x);
+        for (b, (x, w)) in x.as_chunks::<8>().0.as_chunks::<LANES>().0.iter().zip(&self.last).enumerate() {
+            let w = w.map(|(w, quotient)| (L::load(&w), L::load(&quotient)));
+            let mut x = L::transposed(x.map(|x| L::load(&x)));
             for j in 0..4 {
-                let (u, t) = (x[j].reduce(q), x[j + 4].mul_factor(w[0].0, w[0].1, q));
+                let (u, t) = (x[j].reduce(q), x[j + 4].mul_factor(w[0], q));
                 (x[j], x[j + 4]) = (u.add(t), u.sub(t));
             }
             for j in [0, 1, 4, 5] {
                 let w = w[1 + j / 4];
-                let (u, t) = (x[j], x[j + 2].mul_factor(w.0, w.1, q));
+                let (u, t) = (x[j], x[j + 2].mul_factor(w, q));
                 (x[j], x[j + 2]) = (u.add(t), u.sub(t));
             }
             for j in [0, 2, 4, 6] {
                 let w = w[3 + j / 2];
-                let (u, t) = (x[j], x[j + 1].mul_factor(w.0, w.1, q));
+                let (u, t) = (x[j], x[j + 1].mul_factor(w, q));
                 (x[j], x[j + 1]) = (u.add(t), u.sub(t));
             }
-            restored(x.map(|x| x.canonical(q).to_residues()), out);
+            sink.put(b, L::transposed(x));
         }
     }
-}
 
-struct Inverse<'a>(&'a Vector, &'a mut [u64], &'a mut [f64]);
-
-impl Kernel for Inverse<'_> {
-    /// Values are at most q in absolute value between layers.
+    /// Inverse of the transform times `scale` / `n`, for values of at most 4 q in absolute value. `sink` receives
+    /// consecutive vectors of the result, with their number; its values are at most 0.75 q.
     #[inline(always)]
-    fn call(self) {
-        let Self(v, a, x) = self;
-        let (n, q) = (a.len(), v.q);
-        let pair = |u: Lanes, t: Lanes, (w, quotient): (Lanes, Lanes)| {
-            (u.add(t).reduce(q), u.sub(t).mul_factor(w, quotient, q))
-        };
-        let groups = a.as_chunks::<8>().0.as_chunks::<LANES>().0.iter();
-        for ((a, out), w) in groups.zip(x.as_chunks_mut::<8>().0.as_chunks_mut::<LANES>().0).zip(&v.first) {
-            let mut x = transposed(a.map(|group| Lanes::from_residues(&group).to_array()));
+    pub(crate) fn inverse<L: Lanes>(&self, x: &mut [f64], scale: u64, mut sink: impl Sink<L>) {
+        // values are at most q between layers
+        let (n, q) = (x.len(), self.q.splat::<L>());
+        for (group, w) in x.as_chunks_mut::<8>().0.as_chunks_mut::<LANES>().0.iter_mut().zip(&self.first) {
+            let w = w.map(|(w, quotient)| (L::load(&w), L::load(&quotient)));
+            let mut x = L::transposed(group.map(|x| L::load(&x)));
             for j in [0, 2, 4, 6] {
-                (x[j], x[j + 1]) = pair(x[j], x[j + 1], w[3 + j / 2]);
+                (x[j], x[j + 1]) = pair(q, x[j], x[j + 1], w[3 + j / 2]);
             }
             for j in [0, 1, 4, 5] {
-                (x[j], x[j + 2]) = pair(x[j], x[j + 2], w[1 + j / 4]);
+                (x[j], x[j + 2]) = pair(q, x[j], x[j + 2], w[1 + j / 4]);
             }
             for j in 0..4 {
-                (x[j], x[j + 4]) = pair(x[j], x[j + 4], w[0]);
+                (x[j], x[j + 4]) = pair(q, x[j], x[j + 4], w[0]);
             }
-            let x = x.map(Lanes::to_array);
-            for (i, group) in out.iter_mut().enumerate() {
-                *group = std::array::from_fn(|j| x[j][i]);
+            for (x, out) in L::transposed(x).into_iter().zip(group) {
+                x.store(out);
             }
         }
         let (mut blocks, mut size) = (n / 8, 8);
         while blocks >= 4 {
             // two layers at once
             for (i, block) in x.chunks_exact_mut(4 * size).enumerate() {
-                let w1 = v.inverse_roots.one(blocks / 4 + i);
-                let w2 = v.inverse_roots.one(blocks / 2 + 2 * i);
-                let w3 = v.inverse_roots.one(blocks / 2 + 2 * i + 1);
+                let w1 = self.inverse_roots.one(blocks / 4 + i);
+                let w2 = self.inverse_roots.one(blocks / 2 + 2 * i);
+                let w3 = self.inverse_roots.one(blocks / 2 + 2 * i + 1);
                 let (low, high) = block.split_at_mut(2 * size);
                 let ((x0, x1), (x2, x3)) = (low.split_at_mut(size), high.split_at_mut(size));
                 let low = x0.as_chunks_mut().0.iter_mut().zip(x1.as_chunks_mut().0);
                 let high = x2.as_chunks_mut().0.iter_mut().zip(x3.as_chunks_mut().0);
                 for ((x0, x1), (x2, x3)) in low.zip(high) {
-                    let (b0, b1) = pair(Lanes::load(x0), Lanes::load(x1), w2);
-                    let (b2, b3) = pair(Lanes::load(x2), Lanes::load(x3), w3);
-                    let ((c0, c2), (c1, c3)) = (pair(b0, b2, w1), pair(b1, b3, w1));
-                    (*x0, *x1) = (c0.to_array(), c1.to_array());
-                    (*x2, *x3) = (c2.to_array(), c3.to_array());
+                    let (b0, b1) = pair(q, L::load(x0), L::load(x1), w2);
+                    let (b2, b3) = pair(q, L::load(x2), L::load(x3), w3);
+                    let ((c0, c2), (c1, c3)) = (pair(q, b0, b2, w1), pair(q, b1, b3, w1));
+                    c0.store(x0);
+                    c1.store(x1);
+                    c2.store(x2);
+                    c3.store(x3);
                 }
             }
             blocks /= 4;
             size *= 4;
         }
         if blocks == 2 {
-            let w = v.inverse_roots.one(1);
+            let w = self.inverse_roots.one(1);
             let (low, high) = x.split_at_mut(n / 2);
             for (a, b) in low.as_chunks_mut().0.iter_mut().zip(high.as_chunks_mut().0) {
-                let (u, t) = pair(Lanes::load(a), Lanes::load(b), w);
-                (*a, *b) = (u.to_array(), t.to_array());
+                let (u, t) = pair(q, L::load(a), L::load(b), w);
+                u.store(a);
+                t.store(b);
             }
         }
-        let (scale, quotient) = (Lanes::splat(v.n_inverse), Lanes::splat(v.n_inverse / q.q));
-        for (x, a) in x.as_chunks().0.iter().zip(a.as_chunks_mut().0) {
-            *a = Lanes::load(x).mul_factor(scale, quotient, q).canonical(q).to_residues();
+        let scale = self.q.factor(self.modulus.mul(scale, self.n_inverse));
+        for (i, x) in x.as_chunks().0.iter().enumerate() {
+            sink.put(i, L::load(x).mul_factor(scale, q));
+        }
+    }
+
+    /// The prime.
+    #[inline(always)]
+    pub(crate) fn prime(&self) -> Prime {
+        self.q
+    }
+}
+
+/// A butterfly of the inverse.
+#[inline(always)]
+fn pair<L: Lanes>(q: Prime<L>, u: L, t: L, w: (L, L)) -> (L, L) {
+    (u.add(t).reduce(q), u.sub(t).mul_factor(w, q))
+}
+
+struct Forward<'a>(&'a Vector, &'a mut [u64], &'a mut [f64]);
+
+impl Kernel for Forward<'_> {
+    #[inline(always)]
+    fn call<L: Lanes>(self) {
+        load::<L>(self.2, self.1);
+        self.0.forward::<L>(self.2, Residues(self.0.q, self.1));
+    }
+}
+
+struct Inverse<'a>(&'a Vector, &'a mut [u64], &'a mut [f64], u64);
+
+impl Kernel for Inverse<'_> {
+    #[inline(always)]
+    fn call<L: Lanes>(self) {
+        load::<L>(self.2, self.1);
+        self.0.inverse::<L>(self.2, self.3, Residues(self.0.q, self.1));
+    }
+}
+
+/// Residues as floating-point numbers.
+#[inline(always)]
+pub(crate) fn load<L: Lanes>(x: &mut [f64], residues: &[u64]) {
+    for (x, residues) in x.as_chunks_mut().0.iter_mut().zip(residues.as_chunks().0) {
+        L::from_residues(residues).store(x);
+    }
+}
+
+/// Writes canonical residues.
+struct Residues<'a>(Prime, &'a mut [u64]);
+
+impl<L: Lanes> Sink<L> for Residues<'_> {
+    #[inline(always)]
+    fn put(&mut self, i: usize, x: L) {
+        x.canonical(self.0.splat()).to_residues(&mut self.1.as_chunks_mut().0[i]);
+    }
+}
+
+impl<L: Lanes> Sink<[L; 8]> for Residues<'_> {
+    #[inline(always)]
+    fn put(&mut self, b: usize, x: [L; 8]) {
+        for (j, x) in x.into_iter().enumerate() {
+            self.put(8 * b + j, x);
         }
     }
 }
@@ -299,6 +352,7 @@ impl Kernel for Inverse<'_> {
 mod tests {
     use super::*;
     use crate::modulus::primes;
+    use crate::simd::tests::with_each_instruction_set;
 
     /// Repeatable values below `q`, with the extremes first.
     fn values(n: usize, q: u64, seed: u64) -> Vec<u64> {
@@ -356,21 +410,23 @@ mod tests {
 
     #[test]
     fn vectors_and_integers_agree() {
-        for log_n in 6..=13 {
-            for bits in [22, 40, 50] {
-                let (n, m) = (1 << log_n, Modulus::new(primes(bits, 2 << log_n, 1)[0]));
-                let ntt = Ntt::new(m, n);
-                for original in [values(n, m.value(), 7), vec![m.value() - 1; n]] {
-                    let (mut a, mut b) = (original.clone(), original.clone());
-                    ntt.forward(&mut a);
-                    ntt.forward_integers(&mut b);
-                    assert_eq!(a, b, "n = {n}");
-                    ntt.inverse(&mut a);
-                    ntt.inverse_integers(&mut b);
-                    assert_eq!(a, b, "n = {n}");
+        with_each_instruction_set(|| {
+            for log_n in 6..=13 {
+                for bits in [22, 40, 50] {
+                    let (n, m) = (1 << log_n, Modulus::new(primes(bits, 2 << log_n, 1)[0]));
+                    let ntt = Ntt::new(m, n);
+                    for original in [values(n, m.value(), 7), vec![m.value() - 1; n]] {
+                        let (mut a, mut b) = (original.clone(), original.clone());
+                        ntt.forward(&mut a);
+                        ntt.forward_integers(&mut b);
+                        assert_eq!(a, b, "n = {n}");
+                        ntt.inverse(&mut a);
+                        ntt.inverse_integers(&mut b);
+                        assert_eq!(a, b, "n = {n}");
+                    }
                 }
             }
-        }
+        });
     }
 
     #[test]

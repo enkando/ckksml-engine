@@ -42,7 +42,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - run: rustup toolchain install 1.88 --profile minimal && rustup default 1.88
+      - run: rustup toolchain install 1.89 --profile minimal && rustup default 1.89
       - run: cargo test
 
   python:

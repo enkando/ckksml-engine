@@ -2,6 +2,7 @@
 
 import numpy as np
 import pytest
+
 from ckksml_engine import ckks
 
 RINGS = [1 << k for k in range(12, 18)]

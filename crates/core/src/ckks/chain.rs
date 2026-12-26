@@ -121,16 +121,8 @@ impl Chain {
         security.max_modulus_bits(self.shape.n).is_some_and(|limit| self.modulus_bits() <= limit)
     }
 
-    /// Work of a key switch at the top level, in word operations.
-    pub fn key_switch_cost(&self) -> f64 {
-        let (n, log_n) = (self.shape.n as f64, f64::from(self.shape.n.trailing_zeros()));
-        let (q, p, d) = (self.primes.len() as f64, self.special.len() as f64, self.digits.len() as f64);
-        let transforms = q + d * (q + p) - q + 2.0 * (p + q) + 2.0 * q;
-        let products = q * (q + p) + 2.0 * d * (q + p) + 2.0 * p * q;
-        n * (transforms * log_n + products)
-    }
-
-    /// The secure chain with the cheapest key switches, among the given rings.
+    /// The secure chain with the cheapest key switches, among the given rings. `None` as the security accepts any
+    /// modulus, for tests.
     pub fn choose(
         rings: &[usize],
         depth: usize,
@@ -138,26 +130,43 @@ impl Chain {
         base_bits: u32,
         security: Option<Security>,
     ) -> Option<Self> {
-        let mut best: Option<Self> = None;
-        for &n in rings {
-            let limit = match security {
-                Some(level) => level.max_modulus_bits(n).unwrap_or(0),
-                None => u32::MAX,
-            };
-            let most = (base_bits + depth as u32 * scale_bits).div_ceil(MAX_BITS - 1);
-            for special in 1..=most.min(64) as usize {
-                let least = base_bits + depth as u32 * scale_bits + special as u32 * MAX_BITS;
-                if least > limit.saturating_add(4 + depth as u32) {
-                    break;
-                }
-                let Some(chain) = Self::new(Shape { n, depth, scale_bits, base_bits, special }) else { continue };
-                let cheaper = best.as_ref().is_none_or(|b| chain.key_switch_cost() < b.key_switch_cost());
-                if chain.modulus_bits() <= limit && cheaper {
-                    best = Some(chain);
-                }
+        let limit = |n: usize| security.map_or(Some(u32::MAX), |level| level.max_modulus_bits(n));
+        // sizes are estimated first: finding primes is much slower
+        let mut options = Vec::new();
+        for (&n, special) in rings.iter().flat_map(|n| (1..=64).map(move |special| (n, special))) {
+            let shape = Shape { n, depth, scale_bits, base_bits, special };
+            if limit(n).is_some_and(|limit| shape.least_modulus_bits() <= limit) && special <= shape.count() {
+                options.push((shape.key_switch_cost(), shape));
             }
         }
-        best
+        options.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut chains = options.into_iter().filter_map(|(_, shape)| Self::new(shape));
+        chains.find(|c| limit(c.shape.n).is_some_and(|limit| c.modulus_bits() <= limit))
+    }
+}
+
+impl Shape {
+    /// Number of primes of the chain.
+    fn count(&self) -> usize {
+        self.depth + self.base_bits.div_ceil(MAX_BITS) as usize
+    }
+
+    /// A lower bound on [`Chain::modulus_bits`].
+    fn least_modulus_bits(&self) -> u32 {
+        let bits = self.base_bits as usize + self.depth * self.scale_bits as usize + self.special * MAX_BITS as usize;
+        // primes are at most a few percent below their nominal size, less than a tenth of a bit
+        (bits - self.count() / 10 - 2) as u32
+    }
+
+    /// Estimated work of a product at the top level, in word operations.
+    fn key_switch_cost(&self) -> f64 {
+        let (n, log_n) = (self.n as f64, f64::from(self.n.trailing_zeros()));
+        let (q, p) = (self.count() as f64, self.special as f64);
+        let per_digit = (self.special as u32 * MAX_BITS / self.scale_bits).max(1);
+        let d = (q / f64::from(per_digit)).ceil();
+        // the transforms, then the conversions between primes and the products with the key
+        let transforms = q + d * (q + p) - q + 2.0 * (p + q);
+        n * (transforms * log_n + q * (q + p) + 2.0 * d * (q + p) + 2.0 * p * q)
     }
 }
 

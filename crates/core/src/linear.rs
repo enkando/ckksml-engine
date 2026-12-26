@@ -23,7 +23,7 @@ use std::fmt;
 
 use zeroize::Zeroizing;
 
-use crate::modulus::{Factor, Modulus};
+use crate::modulus::{MAX_BITS, Modulus, Wide};
 use crate::ring::{Ring, SecretKey};
 use crate::sample::{SIGMA, Seed};
 use crate::security::Security;
@@ -35,8 +35,8 @@ const RINGS: [(usize, usize); 4] = [(1 << 11, 1), (1 << 12, 1), (1 << 12, 2), (1
 const DEVIATIONS: f64 = 8.0;
 /// Largest scaled input or weight, below every prime.
 const MAX_SCALED: f64 = (1_u64 << 48) as f64;
-/// Sums of lazily reduced products that fit in a word.
-const LAZY_TERMS: usize = 4096;
+/// Most features of a model: sums of that many products of residues fit in 128 bits.
+const MAX_FEATURES: usize = 1 << (128 - 2 * MAX_BITS);
 
 /// Why a plan, a request or a response was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,7 +114,7 @@ pub struct Server {
     /// Scaled intercepts by output, as stored.
     scaled_intercepts: Vec<i128>,
     /// For each prime, the weights by output and then feature.
-    weights: Vec<Vec<Factor>>,
+    weights: Vec<Vec<u64>>,
     /// For each prime, the intercepts by output.
     intercepts: Vec<Vec<u64>>,
 }
@@ -155,6 +155,9 @@ impl Plan {
         let features = lower.len();
         if features == 0 || weights.is_empty() {
             return Err(Error::Invalid("the model needs at least one feature and one output"));
+        }
+        if features > MAX_FEATURES {
+            return Err(Error::Invalid("the model has too many features"));
         }
         if upper.len() != features || intercepts.len() != weights.len() || weights.iter().any(|w| w.len() != features) {
             return Err(Error::Invalid("the weights, intercepts and input ranges do not match"));
@@ -281,7 +284,7 @@ impl Spec {
         };
         let ranges = lower.iter().zip(&upper).all(|(l, u)| l.is_finite() && u.is_finite() && l <= u);
         let scaled = scales[0] <= MAX_SCALED && scales.iter().all(|s| s.is_finite() && *s >= 1.0);
-        if features == 0 || outputs == 0 || !ranges || !scaled {
+        if features == 0 || features > MAX_FEATURES || outputs == 0 || !ranges || !scaled {
             return Err(Malformed.into());
         }
         Ok(Self { id, ring, security, lower, upper, outputs, input_scale: scales[0], weight_scale: scales[1] })
@@ -508,7 +511,7 @@ fn same_model(ours: Id, theirs: Id) -> Result<(), Error> {
 impl Server {
     fn new(spec: Spec, scaled_weights: Vec<i64>, scaled_intercepts: Vec<i128>) -> Self {
         let moduli = || spec.ring.tables().iter().map(|t| t.modulus());
-        let weights = moduli().map(|m| scaled_weights.iter().map(|&w| m.factor(m.from_signed(w))).collect()).collect();
+        let weights = moduli().map(|m| scaled_weights.iter().map(|&w| m.from_signed(w)).collect()).collect();
         let residues = |m: Modulus| scaled_intercepts.iter().map(move |b| b.rem_euclid(i128::from(m.value())) as u64);
         let intercepts = moduli().map(|m| residues(m).collect()).collect();
         Self { weights, intercepts, spec, scaled_weights, scaled_intercepts }
@@ -555,41 +558,44 @@ impl Server {
         let mut response = Response { id: self.spec.id, samples, masks: Vec::new(), values: Vec::new() };
         for (p, table) in self.spec.ring.tables().iter().enumerate() {
             let m = table.modulus();
+            let wide = m.wide();
             let rows = || self.weights[p].chunks_exact(features);
             let scores = request.values[p]
                 .chunks_exact(features)
-                .flat_map(|x| rows().zip(&self.intercepts[p]).map(move |(w, &b)| m.add(weighted_sum(m, x, w), b)));
+                .flat_map(|x| rows().zip(&self.intercepts[p]).map(move |(w, &b)| m.add(weighted_sum(wide, x, w), b)));
             response.values.push(scores.collect());
+            let mut a = vec![0; n];
             response.masks.push(match kind {
                 Layout::Samples => {
-                    let mut a = vec![0; n];
                     request.seed.sampler(stream(0, features, 0, primes, p)).uniform(m, &mut a);
                     rows()
                         .flat_map(|w| {
                             // the polynomial sum_f w_f X^-f moves the score of sample s to coefficient s * features
                             let mut c = vec![0; n];
-                            c[0] = w[0].w;
-                            (1..features).for_each(|f| c[n - f] = m.neg(w[f].w));
+                            c[0] = w[0];
+                            (1..features).for_each(|f| c[n - f] = m.neg(w[f]));
                             table.forward(&mut c);
-                            c.iter_mut().zip(&a).for_each(|(x, &y)| *x = m.mul(*x, y));
+                            c.iter_mut().zip(&a).for_each(|(x, &y)| *x = wide.reduce(u128::from(*x) * u128::from(y)));
                             c
                         })
                         .collect()
                 }
                 Layout::Features => {
-                    let mut out = vec![0; self.intercepts[p].len() * groups * n];
-                    let mut a = vec![0; n];
+                    let outputs = self.intercepts[p].len();
+                    let mut out = vec![0; outputs * groups * n];
+                    let mut sums = vec![0_u128; outputs * n];
                     for g in 0..groups {
+                        sums.fill(0);
                         for f in 0..features {
                             request.seed.sampler(stream(g, features, f, primes, p)).uniform(m, &mut a);
-                            for (k, w) in rows().enumerate() {
-                                let sums = &mut out[(k * groups + g) * n..][..n];
-                                sums.iter_mut().zip(&a).for_each(|(x, &y)| *x += m.mul_lazy(y, w[f]));
-                                if f % LAZY_TERMS == LAZY_TERMS - 1 || f == features - 1 {
-                                    let one = m.factor(1);
-                                    sums.iter_mut().for_each(|x| *x = m.mul_factor(*x, one));
-                                }
+                            for (sums, w) in sums.chunks_exact_mut(n).zip(rows()) {
+                                let w = u128::from(w[f]);
+                                sums.iter_mut().zip(&a).for_each(|(x, &y)| *x += w * u128::from(y));
                             }
+                        }
+                        for (k, sums) in sums.chunks_exact(n).enumerate() {
+                            let mask = &mut out[(k * groups + g) * n..][..n];
+                            mask.iter_mut().zip(sums).for_each(|(x, &sum)| *x = wide.reduce(sum));
                         }
                     }
                     out
@@ -601,12 +607,8 @@ impl Server {
 }
 
 /// `sum_f w_f x_f` modulo a prime.
-fn weighted_sum(m: Modulus, x: &[u64], w: &[Factor]) -> u64 {
-    let one = m.factor(1);
-    x.chunks(LAZY_TERMS).zip(w.chunks(LAZY_TERMS)).fold(0, |acc, (x, w)| {
-        let sum: u64 = x.iter().zip(w).map(|(&x, &w)| m.mul_lazy(x, w)).sum();
-        m.mul_factor(acc + sum, one)
-    })
+fn weighted_sum(wide: Wide, x: &[u64], w: &[u64]) -> u64 {
+    wide.reduce(x.iter().zip(w).map(|(&x, &w)| u128::from(x) * u128::from(w)).sum())
 }
 
 #[cfg(test)]

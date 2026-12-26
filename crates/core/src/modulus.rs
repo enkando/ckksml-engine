@@ -22,6 +22,26 @@ pub struct Factor {
     quotient: u64,
 }
 
+/// Reduces 128-bit integers, such as sums of products that were not reduced one by one.
+#[derive(Clone, Copy, Debug)]
+pub struct Wide {
+    modulus: Modulus,
+    /// `2^64` modulo the prime.
+    word: Factor,
+    one: Factor,
+}
+
+impl Wide {
+    /// `x` modulo the prime, for any `x`. The time does not depend on `x`.
+    #[inline(always)]
+    pub fn reduce(self, x: u128) -> u64 {
+        let m = self.modulus;
+        // both terms are below 2q
+        let sum = m.mul_lazy((x >> 64) as u64, self.word) + m.mul_lazy(x as u64, self.one);
+        reduce_once(reduce_once(sum, 2 * m.q), m.q)
+    }
+}
+
 /// `x - q` when `x >= q`, else `x`, without a branch. Needs `x < 2^63` and `q < 2^63`.
 #[inline(always)]
 pub(crate) fn reduce_once(x: u64, q: u64) -> u64 {
@@ -113,6 +133,12 @@ impl Modulus {
     #[inline(always)]
     pub fn mul_factor(self, x: u64, f: Factor) -> u64 {
         reduce_once(self.mul_lazy(x, f), self.q)
+    }
+
+    /// Prepares the reduction of sums of products.
+    pub fn wide(self) -> Wide {
+        let word = ((1_u128 << 64) % u128::from(self.q)) as u64;
+        Wide { modulus: self, word: self.factor(word), one: self.factor(1) }
     }
 
     /// The residue of a signed integer with `|x| < q`, without a branch.
@@ -209,6 +235,17 @@ mod tests {
         }
         assert_eq!((m.from_signed(-1), m.from_signed(0), m.from_signed(7)), (q - 1, 0, 7));
         assert_eq!(m.mul(m.inv(12345), 12345), 1);
+    }
+
+    #[test]
+    fn wide_reduction_matches_the_remainder() {
+        for bits in [20, 50] {
+            let m = Modulus::new(primes(bits, 1 << 13, 1)[0]);
+            let q = u128::from(m.value());
+            for x in [0, 1, q - 1, q, 2 * q, q * q - 1, 1 << 64, (1 << 64) - 1, u128::MAX, u128::MAX / 3] {
+                assert_eq!(u128::from(m.wide().reduce(x)), x % q);
+            }
+        }
     }
 
     #[test]

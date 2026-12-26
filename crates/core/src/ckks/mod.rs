@@ -6,6 +6,7 @@ mod cipher;
 mod context;
 mod convert;
 mod embedding;
+mod integers;
 mod keys;
 mod memory;
 mod vector;

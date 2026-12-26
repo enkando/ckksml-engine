@@ -6,10 +6,12 @@
 use std::ops::Range;
 
 use rayon::prelude::*;
+use zeroize::Zeroizing;
 
 use super::chain::{Chain, Shape};
 use super::convert::Converter;
 use super::embedding::Embedding;
+use super::integers::Integers;
 use super::memory::Rows;
 use crate::modulus::{Factor, Modulus, Wide, reduce_once};
 use crate::ntt::Ntt;
@@ -167,27 +169,25 @@ impl Context {
         }
     }
 
-    /// Integer coefficients as a transformed polynomial over the first `count` primes. The time does not depend on the
-    /// values, below `2^100` in absolute value.
-    pub(super) fn transform_integers(&self, x: &[i128], count: usize) -> Rows {
+    /// Real slots as a transformed polynomial over the first `count` primes. For public values.
+    pub(super) fn transform_slots(&self, slots: &[f64], scale: f64, count: usize) -> Rows {
         let mut out = Rows::unspecified(count * self.size());
-        self.for_rows(&mut out, |i, row| {
-            row.iter_mut().zip(x).for_each(|(r, &c)| *r = self.wides[i].reduce_signed(c));
-            self.tables[i].forward(row);
-        });
+        self.transform(&self.integers(slots, scale), None, &mut out);
         out
     }
 
-    /// Real slots as a transformed polynomial over the first `count` primes.
-    pub(super) fn transform_slots(&self, slots: &[f64], scale: f64, count: usize) -> Rows {
-        const WORD: f64 = 4_294_967_296.0;
-        let integer = |c: &f64| {
-            // in two parts, because the conversion to i128 may take a time that depends on the value
-            let high = (c / WORD).round();
-            i128::from(high as i64) * (1 << 32) + i128::from((c - high * WORD).round() as i64)
-        };
-        let coefficients = self.embedding.coefficients(slots, scale);
-        self.transform_integers(&coefficients.iter().map(integer).collect::<Vec<_>>(), count)
+    /// The coefficients of the polynomial with these slots, times `scale`.
+    pub(super) fn integers(&self, slots: &[f64], scale: f64) -> Integers {
+        Integers::rounded(&Zeroizing::new(self.embedding.coefficients(slots, scale)))
+    }
+
+    /// Rows that have all of a decrypted polynomial, whose coefficients are far below `2^120`.
+    pub(super) fn rows_to_decrypt(&self, count: usize) -> usize {
+        let bits = self.tables[..count].iter().scan(0, |sum, t| {
+            *sum += t.modulus().bits();
+            Some(*sum)
+        });
+        bits.take_while(|&sum| sum <= 120).count()
     }
 
     /// Divides by the primes of the rows after `kept`, rounding.
@@ -251,12 +251,9 @@ impl Context {
 
     /// Centered values of the coefficients of a transformed polynomial, from its first primes.
     pub(super) fn centered(&self, rows: &[u64]) -> Vec<f64> {
-        let (n, mut count, mut bits) = (self.size(), 0, 0);
-        while count * n < rows.len() && bits + self.tables[count].modulus().bits() <= 120 {
-            bits += self.tables[count].modulus().bits();
-            count += 1;
-        }
-        let mut digits = zeroize::Zeroizing::new(rows[..count * n].to_vec());
+        let n = self.size();
+        let count = self.rows_to_decrypt(rows.len() / n);
+        let mut digits = Zeroizing::new(rows[..count * n].to_vec());
         self.for_rows(&mut digits, |i, row| self.tables[i].inverse(row));
         // mixed-radix digits: x = d0 + q0 (d1 + q1 (d2 + ...))
         for i in 1..count {
@@ -301,11 +298,12 @@ mod tests {
     fn divisions_round_to_the_nearest() {
         let c = context();
         let q = i128::from(c.chain.primes[c.count(3)]);
-        let x: Vec<i128> = (0..1024).map(|i| (i - 500) * 1_234_567_891_234_567 + 17 * i).collect();
-        let mut rows = c.transform_integers(&x, c.count(4));
+        let x: Vec<f64> = (0..1024).map(|i| f64::from(i - 500) * 1_234_567_891_237.0).collect();
+        let mut rows = Rows::unspecified(c.count(4) * c.size());
+        c.transform(&Integers::rounded(&x), None, &mut rows);
         c.rescale(&mut rows, 4);
         for (got, &x) in c.centered(&rows).iter().zip(&x) {
-            assert!((got - x as f64 / q as f64).abs() <= 0.5 + 1e-9);
+            assert!((got - x / q as f64).abs() <= 0.5 + 1e-9);
         }
     }
 

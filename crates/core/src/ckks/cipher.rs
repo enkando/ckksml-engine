@@ -6,7 +6,8 @@
 use zeroize::Zeroizing;
 
 use super::context::Context;
-use super::keys::{EvaluationKeys, Secret, SwitchKey, errors, small, uniform};
+use super::integers::Masks;
+use super::keys::{EvaluationKeys, Secret, SwitchKey, errors, uniform};
 use super::memory::Rows;
 use crate::sample::Seed;
 
@@ -83,23 +84,18 @@ impl Context {
         let count = self.count(level);
         let (seed, noise) = (Seed::random(), Seed::random());
         let c1 = uniform(self, &seed, 0, count);
-        let mut c0 = self.transform_slots(slots, self.scale(level), count);
-        let e = Zeroizing::new(small(self, &errors(self, &noise, 0), count));
-        let n = self.size();
-        self.for_rows(&mut c0, |i, row| {
-            let (m, at) = (self.tables()[i].modulus(), i * n..(i + 1) * n);
-            let masks = c1[at.clone()].iter().zip(&secret.rows[at.clone()]);
-            for ((x, &e), (&a, &s)) in row.iter_mut().zip(&e[at]).zip(masks) {
-                *x = m.sub(m.add(*x, e), m.mul(a, s));
-            }
-        });
+        let mut x = self.integers(slots, self.scale(level));
+        x.add(&errors(self, &noise, 0));
+        let mut c0 = Rows::unspecified(c1.len());
+        self.transform(&x, Some(&Masks { a: &c1, s: &secret.rows, plain: None }), &mut c0);
         Ciphertext { level, c0, c1, seed: Some(seed) }
     }
 
     /// The slots of a ciphertext.
     pub fn decrypt(&self, secret: &Secret, x: &Ciphertext) -> Vec<f64> {
         let n = self.size();
-        let mut rows = Zeroizing::new(x.c0.to_vec());
+        let count = self.rows_to_decrypt(self.count(x.level));
+        let mut rows = Zeroizing::new(x.c0[..count * n].to_vec());
         self.for_rows(&mut rows, |i, row| {
             let (m, at) = (self.tables()[i].modulus(), i * n..(i + 1) * n);
             for ((x, &c), &s) in row.iter_mut().zip(&x.c1[at.clone()]).zip(&secret.rows[at]) {

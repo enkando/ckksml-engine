@@ -10,6 +10,7 @@ use rayon::prelude::*;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::context::Context;
+use super::integers::{Integers, Masks};
 use super::memory::Rows;
 use crate::sample::Seed;
 
@@ -34,20 +35,11 @@ impl Secret {
     /// The key of a stored seed.
     pub fn from_seed(c: &Context, seed: Seed) -> Self {
         let mut sampler = seed.sampler(0);
-        let s: Zeroizing<Vec<i64>> = Zeroizing::new((0..c.size()).map(|_| sampler.ternary()).collect());
-        Self { seed, rows: small(c, &s, c.tables().len()) }
+        let s = Integers::small(std::iter::repeat_with(|| sampler.ternary()), c.size());
+        let mut rows = vec![0; c.tables().len() * c.size()];
+        c.transform(&s, None, &mut rows);
+        Self { seed, rows }
     }
-}
-
-/// A polynomial with small coefficients, transformed over the first `count` tables.
-pub(super) fn small(c: &Context, x: &[i64], count: usize) -> Vec<u64> {
-    let mut out = vec![0; count * c.size()];
-    c.for_rows(&mut out, |i, row| {
-        let table = &c.tables()[i];
-        row.iter_mut().zip(x).for_each(|(r, &v)| *r = table.modulus().from_signed(v));
-        table.forward(row);
-    });
-    out
 }
 
 /// Uniform rows for the first `count` tables. Row `i` is stream `first + i` of the seed.
@@ -58,9 +50,9 @@ pub(super) fn uniform(c: &Context, seed: &Seed, first: u64, count: usize) -> Row
 }
 
 /// Gaussian errors, from a seed that nobody else knows.
-pub(super) fn errors(c: &Context, seed: &Seed, stream: u64) -> Zeroizing<Vec<i64>> {
+pub(super) fn errors(c: &Context, seed: &Seed, stream: u64) -> Integers {
     let mut sampler = seed.sampler(stream);
-    Zeroizing::new((0..c.size()).map(|_| sampler.gaussian()).collect())
+    Integers::small(std::iter::repeat_with(|| sampler.gaussian()), c.size())
 }
 
 /// One digit of a [`SwitchKey`]: transformed rows for every prime of the chain, then the special ones.
@@ -86,19 +78,9 @@ impl SwitchKey {
         let digits = c.digits(c.chain().primes.len());
         let part = |(j, digit): (usize, &std::ops::Range<usize>)| {
             let a = uniform(c, &seed, stream(j), c.tables().len());
-            // no longer secret once the masks are added
-            let mut b = Rows::copied(&Zeroizing::new(small(c, &errors(c, &noise, j as u64), c.tables().len())));
-            let n = c.size();
-            c.for_rows(&mut b, |i, row| {
-                let (m, at) = (c.tables()[i].modulus(), i * n..(i + 1) * n);
-                for ((x, &a), &s) in row.iter_mut().zip(&a[at.clone()]).zip(&to[at.clone()]) {
-                    *x = m.sub(*x, m.mul(a, s));
-                }
-                if digit.contains(&i) {
-                    let p = c.special_product()[i];
-                    row.iter_mut().zip(&from[at]).for_each(|(x, &t)| *x = m.add(*x, m.mul_factor(t, p)));
-                }
-            });
+            let mut b = Rows::unspecified(a.len());
+            let masks = Masks { a: &a, s: to, plain: Some((digit.clone(), from)) };
+            c.transform(&errors(c, &noise, j as u64), Some(&masks), &mut b);
             Part { b, a }
         };
         Self { parts: digits.par_iter().enumerate().map(part).collect(), seed }

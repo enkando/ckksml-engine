@@ -324,6 +324,61 @@ impl Kernel for TensorProducts<'_> {
     }
 }
 
+/// The transform of an integer polynomial, minus a product, plus another one with a factor. See
+/// [`Context::transform`].
+pub(super) struct Transform<'a> {
+    pub(super) table: &'a Vector,
+    pub(super) words: &'a [f64],
+    /// What the words count, modulo the prime.
+    pub(super) powers: [u64; 3],
+    pub(super) x: &'a mut [f64],
+    pub(super) product: Option<[&'a [u64]; 2]>,
+    pub(super) plain: Option<(&'a [u64], u64)>,
+    pub(super) out: &'a mut [u64],
+}
+
+impl Kernel for Transform<'_> {
+    #[inline(always)]
+    fn call<L: Lanes>(self) {
+        let q = self.table.prime().splat::<L>();
+        let (low, high) = self.words.split_at(self.x.len());
+        for (i, (x, low)) in self.x.as_chunks_mut().0.iter_mut().zip(low.as_chunks().0).enumerate() {
+            let mut sum = L::load(low);
+            for (words, &power) in high.chunks_exact(self.out.len()).zip(&self.powers[1..]) {
+                let words = L::load(&words.as_chunks().0[i]);
+                sum = sum.add(words.mul_factor(self.table.prime().factor(power), q));
+            }
+            sum.reduce(q).store(x);
+        }
+        let end = Masked { q: self.table.prime(), product: self.product, plain: self.plain, out: self.out };
+        self.table.forward::<L>(self.x, end);
+    }
+}
+
+struct Masked<'a> {
+    q: Prime,
+    product: Option<[&'a [u64]; 2]>,
+    plain: Option<(&'a [u64], u64)>,
+    out: &'a mut [u64],
+}
+
+impl<L: Lanes> Sink<[L; 8]> for Masked<'_> {
+    #[inline(always)]
+    fn put(&mut self, b: usize, x: [L; 8]) {
+        let q = self.q.splat::<L>();
+        for (j, mut x) in x.into_iter().enumerate() {
+            let i = 8 * b + j;
+            if let Some([a, s]) = self.product {
+                x = x.sub(L::from_residues(&a.as_chunks().0[i]).mul(L::from_residues(&s.as_chunks().0[i]), q));
+            }
+            if let Some((t, factor)) = self.plain {
+                x = x.add(L::from_residues(&t.as_chunks().0[i]).mul_factor(self.q.factor(factor), q));
+            }
+            x.canonical(q).to_residues(&mut self.out.as_chunks_mut().0[i]);
+        }
+    }
+}
+
 struct Load<'a>(&'a mut [f64], &'a [u64]);
 
 impl Kernel for Load<'_> {

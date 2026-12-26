@@ -5,6 +5,8 @@
 //! The sequence of operations depends only on `n`, never on the values. There are two versions with the same results:
 //! integers, and floating-point vectors when the processor has fused multiply-add.
 
+use zeroize::Zeroizing;
+
 use crate::modulus::{Factor, Modulus, reduce_once};
 use crate::simd::{self, Factors, Kernel, LANES, Lanes, Prime, Sink};
 
@@ -63,7 +65,7 @@ impl Ntt {
     pub fn forward(&self, a: &mut [u64]) {
         assert_eq!(a.len(), self.size());
         match &self.vector {
-            Some(v) => simd::run(Forward(v, a, &mut vec![0.0; a.len()])),
+            Some(v) => simd::run(Forward(v, a, &mut Zeroizing::new(vec![0.0; a.len()]))),
             None => self.forward_integers(a),
         }
     }
@@ -103,7 +105,7 @@ impl Ntt {
     pub fn inverse(&self, a: &mut [u64]) {
         assert_eq!(a.len(), self.size());
         match &self.vector {
-            Some(v) => simd::run(Inverse(v, a, &mut vec![0.0; a.len()], 1)),
+            Some(v) => simd::run(Inverse(v, a, &mut Zeroizing::new(vec![0.0; a.len()]), 1)),
             None => self.inverse_integers(a),
         }
     }

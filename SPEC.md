@@ -32,13 +32,29 @@ the same.
 
 ## Scheme
 
-- Ring `Z[X] / (X^n + 1)`, with `n` from 2^12 to 2^17.
+- Ring `Z[X] / (X^n + 1)`, with `n` from 2^11 to 2^17.
 - Residue number system with primes of at most 50 bits, which suits the vector units of x86-64 and ARM processors.
 - Uniform ternary secret and discrete Gaussian errors with standard deviation 3.19.
 - The size of the modulus for each `n` is bounded for at least 128 bits of classical security. Parameters above the
   bound are refused.
-- Fresh ciphertexts are encrypted with the secret key, and their random part is sent as a 32-byte seed.
+- Fresh ciphertexts are encrypted with the secret key. Their random part comes from one 32-byte seed for each request.
 - Each model asks only for the evaluation keys it uses. A model that only computes weighted sums needs none.
+
+## Linear models
+
+A weighted sum only needs additions and products by constants, which act on the coefficients of a polynomial as they do
+on encoded slots. Linear models therefore skip the CKKS slot encoding: each coefficient holds one value, which doubles
+the values in a polynomial and avoids the error that the encoding amplifies. It also removes the rescaling and every
+evaluation key.
+
+- Inputs are clipped to the range of each feature and mapped to `[-1, 1]`, so the precision does not depend on units.
+- The plan chooses the smallest ring, and the split of the modulus between inputs and weights, for which the error of
+  every score stays below the requested precision. The bound covers rounding and eight standard deviations of the
+  encryption error.
+- Most of the work of the server is a matrix product modulo word-sized primes.
+- The response holds only the coefficients with results. The others would reveal partial sums of the weights.
+
+The module documentation of `linear` describes the two layouts.
 
 ## Threat model
 
@@ -63,6 +79,9 @@ Experimental, with no external review.
 |---|---|
 | Arithmetic modulo word-sized primes | implemented |
 | Negacyclic number-theoretic transform | implemented |
-| Sampling, encoding, keys, encryption | planned |
-| Logistic regression from end to end | planned |
+| Sampling, secret keys, modulus limits | implemented |
+| Linear models: planning, encryption, evaluation, decryption | implemented |
+| Serialization, Python package, use from ckksml | planned |
+| Comparison with Lattigo and OpenFHE | planned |
+| Products of ciphertexts, evaluation keys, rotations | planned |
 | Kernel models, forests, networks, nearest neighbours | planned |

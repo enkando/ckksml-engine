@@ -128,8 +128,9 @@ Experimental, with no external review.
 | Products, weighted sums, rotations and their evaluation keys | implemented |
 | Serialization of keys, models, ciphertexts, requests and responses | implemented |
 | Python package | implemented |
-| Use from ckksml, for every model without bootstrapping | implemented, on the `engine` branch of ckksml |
+| Use from ckksml, for every model without bootstrapping | implemented |
 | Exchange of ciphertexts with Lattigo, for linear models | implemented |
 | Exchange of ciphertexts with Lattigo, for the other models | planned |
 | Instructions for distances, comparisons, conditions and activations | planned |
 | Bootstrapping | planned |
+| Keys shared by several data owners | not implemented |

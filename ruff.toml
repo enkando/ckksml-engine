@@ -1,0 +1,5 @@
+line-length = 120
+src = ["python"]
+
+[lint]
+select = ["E", "F", "I", "B", "UP", "NPY"]

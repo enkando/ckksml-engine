@@ -1,0 +1,35 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "ckksml-engine"
+dynamic = ["version"]   # Cargo.toml
+description = "Encrypted prediction engine for machine learning models (experimental)"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["numpy"]
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+authors = [{ name = "Bryan Kano Ferreira" }]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Topic :: Security :: Cryptography",
+]
+
+[project.urls]
+Homepage = "https://github.com/kanokobo/ckksml-engine"
+
+[tool.maturin]
+manifest-path = "crates/python/Cargo.toml"
+module-name = "ckksml_engine._native"
+python-source = "python"
+
+[tool.pytest.ini_options]
+testpaths = ["python/tests"]

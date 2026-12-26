@@ -22,7 +22,7 @@ them. There are no published packages yet. With Python 3.12 or newer and [Rust](
 
 ```bash
 pip install git+https://github.com/enkando/ckksml-engine
-pip install git+https://github.com/enkando/ckksml@engine
+pip install git+https://github.com/enkando/ckksml
 ```
 
 ```python

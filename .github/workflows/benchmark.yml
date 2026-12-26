@@ -23,6 +23,6 @@ jobs:
         with:
           python-version: "3.13"
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: pip install . "ckksml[all-backends] @ git+https://github.com/enkando/ckksml@engine"
+      - run: pip install . "ckksml[all-backends] @ git+https://github.com/enkando/ckksml"
       - run: grep -m1 "model name" /proc/cpuinfo || lscpu | grep "Model name"
       - run: python benchmarks/models.py --threads ${{ matrix.threads }}

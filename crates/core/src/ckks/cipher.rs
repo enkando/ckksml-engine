@@ -30,7 +30,7 @@ impl Ciphertext {
 #[derive(Clone, Debug)]
 pub struct Plain {
     rows: Vec<u64>,
-    scale: f64,
+    level: usize,
 }
 
 impl Plain {
@@ -45,7 +45,7 @@ impl Plain {
 pub enum Weight<'a> {
     /// The same weight for every slot.
     Number(f64),
-    /// One weight for each slot, encoded with the scale of the sum or any other.
+    /// One weight for each slot, encoded at the level of the sum. The term must have that level too.
     Vector(&'a Plain),
 }
 
@@ -56,6 +56,8 @@ pub enum Error {
     NoLevelLeft,
     /// The keys do not have this rotation.
     NoRotation(usize),
+    /// A public vector was encoded for another level.
+    OtherLevel,
 }
 
 impl std::fmt::Display for Error {
@@ -63,6 +65,7 @@ impl std::fmt::Display for Error {
         match self {
             Self::NoLevelLeft => write!(f, "the computation is deeper than its parameters allow"),
             Self::NoRotation(k) => write!(f, "there is no key to rotate by {k} slots"),
+            Self::OtherLevel => write!(f, "the vector was encoded for another level"),
         }
     }
 }
@@ -105,10 +108,9 @@ impl Context {
         self.embedding.slot_values(&Zeroizing::new(self.centered(&rows)), self.scale(x.level))
     }
 
-    /// Encodes a public vector for products and additions up to `level`.
+    /// Encodes a public vector for the operations at `level`.
     pub fn encode(&self, slots: &[f64], level: usize) -> Plain {
-        let scale = self.scale(level);
-        Plain { rows: self.transform_slots(slots, scale, self.count(level)), scale }
+        Plain { rows: self.transform_slots(slots, self.scale(level), self.count(level)), level }
     }
 
     fn map(&self, x: &Ciphertext, f: impl Fn(usize, &mut [u64], &mut [u64]) + Sync + Send) -> Ciphertext {
@@ -184,15 +186,17 @@ impl Context {
     }
 
     /// `x + y`, with `y` encoded at the level of `x`.
-    pub fn add_plain(&self, x: &Ciphertext, y: &Plain) -> Ciphertext {
-        assert!(y.scale == self.scale(x.level), "the vector was encoded for another level");
+    pub fn add_plain(&self, x: &Ciphertext, y: &Plain) -> Result<Ciphertext, Error> {
+        if y.level != x.level {
+            return Err(Error::OtherLevel);
+        }
         let (n, mut out) = (self.size(), x.clone());
         out.seed = None;
         self.for_rows(&mut out.c0, |i, row| {
             let m = self.tables()[i].modulus();
             row.iter_mut().zip(&y.rows[i * n..]).for_each(|(a, &b)| *a = m.add(*a, b));
         });
-        out
+        Ok(out)
     }
 
     /// The sum of `weight * x`, computed at `level > 0`; the result is one level lower. Terms may come from any level
@@ -201,11 +205,15 @@ impl Context {
         if level == 0 || terms.iter().any(|(x, _)| x.level < level) {
             return Err(Error::NoLevelLeft);
         }
+        let fits = |x: &Ciphertext, w: &Weight| match w {
+            Weight::Number(_) => true,
+            Weight::Vector(p) => p.level == level && x.level == level,
+        };
+        if !terms.iter().all(|(x, w)| fits(x, w)) {
+            return Err(Error::OtherLevel);
+        }
         let (n, count, scale) = (self.size(), self.count(level), self.scale(level));
         let number = |x: &Ciphertext, w: f64| (w * scale * (scale / self.scale(x.level))).round() as i128;
-        let vector_fits = |x: &Ciphertext, p: &Plain| {
-            (p.scale * self.scale(x.level) / (scale * scale) - 1.0).abs() < 1e-14 && p.rows.len() >= count * n
-        };
         let (mut c0, mut c1) = (vec![0; count * n], vec![0; count * n]);
         self.for_row_pairs(&mut c0, &mut c1, |i, r0, r1| {
             let (m, wide) = (self.tables()[i].modulus(), self.wide(i));
@@ -228,7 +236,6 @@ impl Context {
                             *s1 += u128::from(x1) * u128::from(number);
                         }),
                         Weight::Vector(p) => {
-                            debug_assert!(vector_fits(x, p), "the vector was encoded for another level");
                             sums.zip(&p.rows[at.clone()]).for_each(|(((s0, s1), (&x0, &x1)), &w)| {
                                 *s0 += u128::from(x0) * u128::from(w);
                                 *s1 += u128::from(x1) * u128::from(w);
@@ -415,7 +422,7 @@ mod tests {
         check(&t, &t.c.sub(&x, &y).unwrap(), 1e-8, |i| t.x[i] - t.y[i]);
         check(&t, &t.c.neg(&x), 1e-8, |i| -t.x[i]);
         check(&t, &t.c.add_number(&x, -2.5), 1e-8, |i| t.x[i] - 2.5);
-        check(&t, &t.c.add_plain(&x, &t.c.encode(&t.y, 3)), 1e-8, |i| t.x[i] + t.y[i]);
+        check(&t, &t.c.add_plain(&x, &t.c.encode(&t.y, 3)).unwrap(), 1e-8, |i| t.x[i] + t.y[i]);
     }
 
     #[test]

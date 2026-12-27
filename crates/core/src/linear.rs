@@ -41,6 +41,8 @@ const DEVIATIONS: f64 = 8.0;
 const MAX_SCALED: f64 = (1_u64 << 48) as f64;
 /// Most features of a model: sums of that many products of residues fit in 128 bits.
 const MAX_FEATURES: usize = 1 << (128 - 2 * MAX_BITS);
+/// More outputs than any model has. Sizes computed from it do not overflow.
+const MAX_OUTPUTS: usize = 1 << 20;
 
 /// Why a plan, a request or a response was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -164,6 +166,9 @@ impl Plan {
         }
         if features > MAX_FEATURES {
             return Err(Error::Invalid("the model has too many features"));
+        }
+        if weights.len() > MAX_OUTPUTS {
+            return Err(Error::Invalid("the model has too many outputs"));
         }
         if upper.len() != features || intercepts.len() != weights.len() || weights.iter().any(|w| w.len() != features) {
             return Err(Error::Invalid("the weights, intercepts and input ranges do not match"));
@@ -292,7 +297,8 @@ impl Spec {
         };
         let ranges = lower.iter().zip(&upper).all(|(l, u)| l.is_finite() && u.is_finite() && l <= u);
         let scaled = scales[0] <= MAX_SCALED && scales.iter().all(|s| s.is_finite() && *s >= 1.0);
-        if features == 0 || features > MAX_FEATURES || outputs == 0 || !ranges || !scaled {
+        let sizes = (1..=MAX_FEATURES).contains(&features) && (1..=MAX_OUTPUTS).contains(&outputs);
+        if !sizes || !ranges || !scaled {
             return Err(Malformed.into());
         }
         Ok(Self { id, ring, security, lower, upper, outputs, input_scale: scales[0], weight_scale: scales[1] })

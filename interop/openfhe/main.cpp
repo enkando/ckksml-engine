@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "math/dftransform.h"
 #include "openfhe.h"
 
 using namespace lbcrypto;

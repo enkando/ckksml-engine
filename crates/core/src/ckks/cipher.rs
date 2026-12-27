@@ -40,6 +40,11 @@ pub struct Plain {
 }
 
 impl Plain {
+    /// The level of the operations that it is for.
+    pub fn level(&self) -> usize {
+        self.level
+    }
+
     /// Bytes of memory.
     pub fn bytes(&self) -> usize {
         8 * self.rows.len()
@@ -66,6 +71,8 @@ pub enum Error {
     OtherLevel,
     /// A public number is not finite, or too large for the parameters.
     BadNumber,
+    /// Another thread asked the program to stop.
+    Stopped,
 }
 
 impl std::fmt::Display for Error {
@@ -75,6 +82,7 @@ impl std::fmt::Display for Error {
             Self::NoRotation(k) => write!(f, "there is no key to rotate by {k} slots"),
             Self::OtherLevel => write!(f, "the vector was encoded for another level"),
             Self::BadNumber => write!(f, "a number is too large or not finite"),
+            Self::Stopped => write!(f, "the computation was stopped"),
         }
     }
 }

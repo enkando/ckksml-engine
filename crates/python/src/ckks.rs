@@ -1,6 +1,7 @@
 //! The operations on ciphertexts that ckksml runs its model programs with.
 
 mod multiparty;
+mod program;
 
 use std::sync::{Arc, RwLock};
 
@@ -18,9 +19,7 @@ static POOL: RwLock<Option<Arc<rayon::ThreadPool>>> = RwLock::new(None);
 /// Sets the number of threads of the operations (0: one for each processor).
 #[pyfunction]
 fn set_threads(count: usize) -> PyResult<()> {
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(count).build();
-    let pool = pool.map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-    *POOL.write().expect("no thread panics while it holds the pool") = Some(Arc::new(pool));
+    *POOL.write().expect("no thread panics while it holds the pool") = Some(new_pool(count)?);
     Ok(())
 }
 
@@ -31,13 +30,28 @@ fn threads() -> usize {
     pool.as_ref().map_or_else(rayon::current_num_threads, |p| p.current_num_threads())
 }
 
+/// Bytes of the stack of each thread. A thread that waits inside an operation of a program can start another one, up to 32.
+const STACK: usize = 16 << 20;
+
+fn new_pool(count: usize) -> PyResult<Arc<rayon::ThreadPool>> {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(count).stack_size(STACK).build();
+    pool.map(Arc::new).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
 /// Runs without the Python lock, on the chosen threads.
 fn run<T: Send>(py: Python, f: impl FnOnce() -> T + Send) -> T {
     py.detach(|| {
         let pool = POOL.read().expect("no thread panics while it holds the pool").clone();
+        let pool = pool.or_else(|| {
+            let mut chosen = POOL.write().expect("no thread panics while it holds the pool");
+            if chosen.is_none() {
+                *chosen = new_pool(0).ok();
+            }
+            chosen.clone()
+        });
         match pool {
             Some(pool) => pool.install(f),
-            None => f(),
+            None => f(), // the system gives no more threads
         }
     })
 }
@@ -410,5 +424,6 @@ pub fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Ciphertext>()?;
     m.add_class::<Plaintext>()?;
     multiparty::register(&m)?;
+    program::register(&m)?;
     parent.add_submodule(&m)
 }

@@ -1,5 +1,9 @@
 """The ciphertext operations, from Python."""
 
+import signal
+import threading
+import time
+
 import numpy as np
 import pytest
 
@@ -139,3 +143,55 @@ def test_parties_share_a_key(setup):
         parties[0].share(context, result, 3, 20.0)
     with pytest.raises(ValueError, match="malformed"):
         ckks.combine_shares(context, result, [shares[0][:-1]])
+
+
+def test_a_program_has_the_same_bits_as_its_operations(setup):
+    context, secret, keys = setup
+    x, y = np.random.default_rng(4).uniform(-1, 1, (2, context.slots))
+    a, b = context.encrypt(secret, x), context.encrypt(secret, y)
+    w, v = context.encode(y, 3), context.encode(x, 2)
+    product = context.sum(keys, [(a, b), (a, a)], [b, a], [0.5, w], 3)
+    turned = context.rotate(keys, product, 7)
+    last = context.sub_plain(context.neg(context.add_number(context.add(turned, product), 0.5)), v)
+    last = context.sub(context.add_plain(last, v), context.weighted_sum([a], [2.0], 3))
+
+    program = ckks.Program(context)
+    p = program.sum([(a, b), (a, a)], [b, a], [0.5, w], 3)
+    t = program.rotate(p, 7)
+    q = program.sub_plain(program.neg(program.add_number(program.add(t, p), 0.5)), v)
+    q = program.sub(program.add_plain(q, v), program.sum([], [a], [2.0], 3))
+    assert (p.level, q.level) == (2, 2) and len(program) == 11    # two ciphertexts and nine operations
+    results = program.run(keys, [q, t, a])
+    assert [r.to_bytes() for r in results] == [last.to_bytes(), turned.to_bytes(), a.to_bytes()]
+
+
+def test_what_a_program_refuses(setup):
+    context, secret, keys = setup
+    program, other = ckks.Program(context), ckks.Program(context)
+    a = context.encrypt(secret, np.ones(4))
+    with pytest.raises(ValueError, match="another program"):
+        program.neg(other.neg(a))
+    with pytest.raises(RuntimeError, match="deeper"):
+        program.sum([(a, a)], [], [], 0)
+    with pytest.raises(RuntimeError, match="another level"):
+        program.add_plain(a, context.encode(np.ones(4), 1))
+    with pytest.raises(ValueError, match="one weight for each term"):
+        program.sum([(a, a)], [a], [], 3)
+    with pytest.raises(RuntimeError, match="no key to rotate by 2"):
+        program.run(keys, [program.rotate(a, 2)])
+    small = ckks.Context(1 << 11, 3, 40, 60, 2, 50, None)
+    with pytest.raises(ValueError, match="other parameters"):
+        program.neg(small.encrypt(small.secret_key(), np.ones(4)))
+
+
+def test_a_program_stops_when_the_user_interrupts_it(setup):
+    context, secret, keys = setup
+    program = ckks.Program(context)
+    x = context.encrypt(secret, np.ones(4))
+    for _ in range(100_000):  # minutes of work
+        x = program.rotate(x, 1)
+    threading.Timer(0.5, signal.raise_signal, [signal.SIGINT]).start()
+    start = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        program.run(keys, [x])
+    assert time.monotonic() - start < 10

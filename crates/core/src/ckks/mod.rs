@@ -9,9 +9,11 @@ mod embedding;
 pub(crate) mod integers;
 mod keys;
 mod memory;
+mod multiparty;
 mod vector;
 
 pub use chain::{Chain, Shape};
 pub use cipher::{Ciphertext, Error, Plain, Weight};
 pub use context::Context;
 pub use keys::{EvaluationKeys, Secret};
+pub use multiparty::{Coordinator, Party, ShareError, combine_shares};

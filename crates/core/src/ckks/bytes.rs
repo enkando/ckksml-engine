@@ -8,6 +8,7 @@ use super::cipher::Ciphertext;
 use super::context::Context;
 use super::keys::{EvaluationKeys, Rotation, Secret, SwitchKey};
 use super::memory::Rows;
+use super::multiparty::{FirstShare, Joint, PublicKey};
 use crate::sample::Seed;
 use crate::wire::{Kind, Malformed, Reader, Writer, unpack_all};
 
@@ -72,17 +73,132 @@ impl Secret {
     }
 }
 
-impl SwitchKey {
+/// Reads rows over every prime, once for each digit.
+fn read_parts(c: &Context, r: &mut Reader) -> Result<Vec<Rows>, Malformed> {
+    c.chain().digits.iter().map(|_| read_rows(c, r, c.tables().len())).collect()
+}
+
+/// Reads two polynomials over every prime, once for each digit.
+fn read_pairs(c: &Context, r: &mut Reader) -> Result<Vec<[Rows; 2]>, Malformed> {
+    let count = c.tables().len();
+    c.chain().digits.iter().map(|_| Ok([read_rows(c, r, count)?, read_rows(c, r, count)?])).collect()
+}
+
+impl PublicKey {
     fn write(&self, w: &mut Writer) {
         w.bytes(self.seed.as_bytes());
-        self.parts.iter().for_each(|part| write_rows(w, &part.b));
+        write_rows(w, &self.b);
     }
 
     fn read(c: &Context, r: &mut Reader) -> Result<Self, Malformed> {
         let seed = Seed::from_bytes(r.array()?);
-        let digits = c.chain().digits.len();
-        let b = (0..digits).map(|_| read_rows(c, r, c.tables().len())).collect::<Result<_, _>>()?;
-        Ok(Self::from_rows(c, seed, b))
+        Ok(Self::from_rows(c, seed, read_rows(c, r, c.tables().len())?))
+    }
+}
+
+impl FirstShare {
+    pub(super) fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new(Kind::FirstShare);
+        w.number(self.rotations.len());
+        self.own.write(&mut w);
+        write_rows(&mut w, &self.public);
+        let keys = self.relinearization.iter().flatten().chain(self.rotations.iter().flatten());
+        keys.for_each(|rows| write_rows(&mut w, rows));
+        w.finish()
+    }
+
+    /// Reads a message with the shares of `rotations` rotations.
+    pub(super) fn from_bytes(c: &Context, data: &[u8], rotations: usize) -> Result<Self, Malformed> {
+        let mut r = Reader::new(data, Kind::FirstShare)?;
+        if r.number()? != rotations {
+            return Err(Malformed);
+        }
+        let own = PublicKey::read(c, &mut r)?;
+        let public = read_rows(c, &mut r, c.tables().len())?;
+        let relinearization = read_pairs(c, &mut r)?;
+        let rotations = (0..rotations).map(|_| read_parts(c, &mut r)).collect::<Result<_, _>>()?;
+        r.finish()?;
+        Ok(Self { own, public, relinearization, rotations })
+    }
+}
+
+impl Joint {
+    pub(super) fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new(Kind::JointKeys);
+        w.number(self.own.len());
+        self.public.write(&mut w);
+        self.relinearization.iter().flatten().for_each(|rows| write_rows(&mut w, rows));
+        self.own.iter().for_each(|key| key.write(&mut w));
+        w.finish()
+    }
+
+    pub(super) fn from_bytes(c: &Context, data: &[u8]) -> Result<Self, Malformed> {
+        let mut r = Reader::new(data, Kind::JointKeys)?;
+        let parties = r.number()?;
+        let public = PublicKey::read(c, &mut r)?;
+        let relinearization = read_pairs(c, &mut r)?;
+        let own = (0..parties).map(|_| PublicKey::read(c, &mut r)).collect::<Result<_, _>>()?;
+        r.finish()?;
+        Ok(Self { public, relinearization, own })
+    }
+}
+
+/// The second message of a party.
+pub(super) fn second_share(parts: &[Rows]) -> Vec<u8> {
+    let mut w = Writer::new(Kind::SecondShare);
+    parts.iter().for_each(|rows| write_rows(&mut w, rows));
+    w.finish()
+}
+
+/// Reads [`second_share`].
+pub(super) fn read_second_share(c: &Context, data: &[u8]) -> Result<Vec<Rows>, Malformed> {
+    let mut r = Reader::new(data, Kind::SecondShare)?;
+    let parts = read_parts(c, &mut r)?;
+    r.finish()?;
+    Ok(parts)
+}
+
+/// The share of a decryption at `level`.
+pub(super) fn decryption_share(level: usize, rows: [&Rows; 2]) -> Vec<u8> {
+    let mut w = Writer::new(Kind::DecryptionShare);
+    w.number(level);
+    rows.into_iter().for_each(|rows| write_rows(&mut w, rows));
+    w.finish()
+}
+
+/// Reads [`decryption_share`].
+pub(super) fn read_decryption_share(c: &Context, data: &[u8]) -> Result<(usize, [Rows; 2]), Malformed> {
+    let mut r = Reader::new(data, Kind::DecryptionShare)?;
+    let level = r.number()?;
+    if level > c.top() {
+        return Err(Malformed);
+    }
+    let rows = [read_rows(c, &mut r, c.count(level))?, read_rows(c, &mut r, c.count(level))?];
+    r.finish()?;
+    Ok((level, rows))
+}
+
+impl SwitchKey {
+    fn write(&self, w: &mut Writer) {
+        w.number(usize::from(self.seed.is_some()));
+        match &self.seed {
+            Some(seed) => {
+                w.bytes(seed.as_bytes());
+                self.parts.iter().for_each(|part| write_rows(w, &part.b));
+            }
+            None => self.parts.iter().flat_map(|part| [&part.b, &part.a]).for_each(|rows| write_rows(w, rows)),
+        }
+    }
+
+    fn read(c: &Context, r: &mut Reader) -> Result<Self, Malformed> {
+        match r.number()? {
+            1 => {
+                let seed = Seed::from_bytes(r.array()?);
+                Ok(Self::from_rows(c, seed, read_parts(c, r)?))
+            }
+            0 => Ok(Self::from_both(read_pairs(c, r)?.into_iter().map(|[b, a]| (b, a)))),
+            _ => Err(Malformed),
+        }
     }
 }
 
@@ -123,7 +239,7 @@ impl EvaluationKeys {
     /// Bytes of one key in [`EvaluationKeys::to_bytes`].
     pub fn bytes_per_key(chain: &Chain) -> usize {
         let residues = chain.digits.len() * (chain.primes.len() + chain.special.len()) * chain.shape.n;
-        32 + residues * crate::modulus::MAX_BITS as usize / 8
+        40 + residues * crate::modulus::MAX_BITS as usize / 8
     }
 }
 

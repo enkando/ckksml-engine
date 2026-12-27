@@ -31,6 +31,14 @@ pub enum Kind {
     EvaluationKeys = 8,
     /// Encrypted vector.
     Ciphertext = 9,
+    /// First message of a party that shares a key.
+    FirstShare = 10,
+    /// Answer of the server to the first messages.
+    JointKeys = 11,
+    /// Second message of a party.
+    SecondShare = 12,
+    /// Share of a decryption.
+    DecryptionShare = 13,
 }
 
 /// The bytes are not an object of the expected kind and version.

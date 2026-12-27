@@ -8,6 +8,7 @@ use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
+use zeroize::Zeroizing;
 
 /// Threads of the operations. `None` is one thread for each processor.
 static POOL: RwLock<Option<Arc<rayon::ThreadPool>>> = RwLock::new(None);
@@ -81,19 +82,19 @@ struct Context(ckks::Context);
 
 /// Secret key.
 #[pyclass(module = "ckksml_engine.ckks", frozen)]
-struct SecretKey(ckks::Secret);
+struct SecretKey(ckks::Secret, ckks::Shape);
 
 /// Keys with which a server multiplies and rotates.
 #[pyclass(module = "ckksml_engine.ckks", frozen)]
-struct EvaluationKeys(ckks::EvaluationKeys);
+struct EvaluationKeys(ckks::EvaluationKeys, ckks::Shape);
 
 /// Encrypted vector.
 #[pyclass(module = "ckksml_engine.ckks", frozen)]
-struct Ciphertext(ckks::Ciphertext);
+struct Ciphertext(ckks::Ciphertext, ckks::Shape);
 
 /// Encoded public vector.
 #[pyclass(module = "ckksml_engine.ckks", frozen)]
-struct Plaintext(ckks::Plain);
+struct Plaintext(ckks::Plain, ckks::Shape);
 
 #[pymethods]
 impl Ciphertext {
@@ -144,8 +145,9 @@ enum Weight {
     Number(f64),
 }
 
-fn slots<'a>(c: &ckks::Context, x: &'a PyReadonlyArray1<f64>) -> PyResult<&'a [f64]> {
-    let x = x.as_slice().map_err(|_| PyValueError::new_err("the vector must be contiguous"))?;
+/// A copy of a vector, checked. Python code of other threads may change the array while the engine runs.
+fn slots(c: &ckks::Context, x: &PyReadonlyArray1<f64>) -> PyResult<Zeroizing<Vec<f64>>> {
+    let x = Zeroizing::new(x.as_array().to_vec());
     if x.len() > c.slots() {
         return Err(PyValueError::new_err(format!("{} values do not fit in {} slots", x.len(), c.slots())));
     }
@@ -156,9 +158,49 @@ fn slots<'a>(c: &ckks::Context, x: &'a PyReadonlyArray1<f64>) -> PyResult<&'a [f
     Ok(x)
 }
 
+impl Context {
+    /// Refuses an object of another context.
+    fn check(&self, shapes: impl IntoIterator<Item = ckks::Shape>) -> PyResult<()> {
+        let ours = self.0.chain().shape;
+        if shapes.into_iter().all(|shape| shape == ours) {
+            return Ok(());
+        }
+        Err(PyValueError::new_err("an object belongs to a context with other parameters"))
+    }
+
+    fn ciphertext(&self, x: ckks::Ciphertext) -> Ciphertext {
+        Ciphertext(x, self.0.chain().shape)
+    }
+
+    /// Runs an operation on ciphertexts.
+    fn compute(
+        &self,
+        py: Python,
+        f: impl FnOnce(&ckks::Context) -> Result<ckks::Ciphertext, ckks::Error> + Send,
+    ) -> PyResult<Ciphertext> {
+        run(py, || f(&self.0)).map(|x| self.ciphertext(x)).map_err(refuse)
+    }
+}
+
+/// The parameters of everything in a sum.
+fn shapes(
+    pairs: &[(Py<Ciphertext>, Py<Ciphertext>)],
+    terms: &[Py<Ciphertext>],
+    weights: &[Weight],
+) -> Vec<ckks::Shape> {
+    let vectors = weights.iter().filter_map(|w| match w {
+        Weight::Vector(p) => Some(p.get().1),
+        Weight::Number(_) => None,
+    });
+    let factors = pairs.iter().flat_map(|(x, y)| [x, y]);
+    factors.chain(terms).map(|x| x.get().1).chain(vectors).collect()
+}
+
 #[pymethods]
 impl Context {
+    /// `security` is the number of bits that the parameters must reach, or `None` to accept any, for tests only.
     #[new]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python,
         n: usize,
@@ -167,10 +209,12 @@ impl Context {
         base_bits: u32,
         special: usize,
         special_bits: u32,
+        security: Option<u32>,
     ) -> PyResult<Self> {
+        let security = security_level(security)?;
         let shape = ckks::Shape { n, depth, scale_bits, base_bits, special, special_bits };
-        let context = run(py, || ckks::Context::new(shape));
-        context.map(Self).ok_or_else(|| PyValueError::new_err("no primes for these parameters"))
+        let context = run(py, || ckks::Context::new(shape, security));
+        context.map(Self).ok_or_else(|| PyValueError::new_err("these parameters are impossible or not secure enough"))
     }
 
     /// Number of slots.
@@ -193,40 +237,45 @@ impl Context {
 
     /// A new secret key.
     fn secret_key(&self, py: Python) -> SecretKey {
-        SecretKey(run(py, || ckks::Secret::random(&self.0)))
+        SecretKey(run(py, || ckks::Secret::random(&self.0)), self.0.chain().shape)
     }
 
     /// The evaluation keys, with the rotations by `steps` slots.
-    fn evaluation_keys(&self, py: Python, secret: &SecretKey, steps: Vec<usize>) -> EvaluationKeys {
-        EvaluationKeys(run(py, || ckks::EvaluationKeys::new(&self.0, &secret.0, &steps)))
+    fn evaluation_keys(&self, py: Python, secret: &SecretKey, steps: Vec<usize>) -> PyResult<EvaluationKeys> {
+        self.check([secret.1])?;
+        Ok(EvaluationKeys(run(py, || ckks::EvaluationKeys::new(&self.0, &secret.0, &steps)), secret.1))
     }
 
     /// Reads `SecretKey.to_bytes()`.
     fn load_secret_key(&self, data: &[u8]) -> PyResult<SecretKey> {
-        ckks::Secret::from_bytes(&self.0, data).map(SecretKey).map_err(|_| malformed("a secret key"))
+        let key = ckks::Secret::from_bytes(&self.0, data).map_err(|_| malformed("a secret key"))?;
+        Ok(SecretKey(key, self.0.chain().shape))
     }
 
     /// Reads `EvaluationKeys.to_bytes()`.
     fn load_evaluation_keys(&self, py: Python, data: &[u8]) -> PyResult<EvaluationKeys> {
         let keys = run(py, || ckks::EvaluationKeys::from_bytes(&self.0, data));
-        keys.map(EvaluationKeys).map_err(|_| malformed("evaluation keys"))
+        Ok(EvaluationKeys(keys.map_err(|_| malformed("evaluation keys"))?, self.0.chain().shape))
     }
 
     /// Reads `Ciphertext.to_bytes()`.
     fn load_ciphertext(&self, py: Python, data: &[u8]) -> PyResult<Ciphertext> {
         let x = run(py, || ckks::Ciphertext::from_bytes(&self.0, data));
-        x.map(Ciphertext).map_err(|_| malformed("a ciphertext"))
+        x.map(|x| self.ciphertext(x)).map_err(|_| malformed("a ciphertext"))
     }
 
     /// Encrypts a vector. Missing slots are zero.
     fn encrypt(&self, py: Python, secret: &SecretKey, x: PyReadonlyArray1<f64>) -> PyResult<Ciphertext> {
+        self.check([secret.1])?;
         let x = slots(&self.0, &x)?;
-        Ok(Ciphertext(run(py, || self.0.encrypt(&secret.0, x))))
+        Ok(self.ciphertext(run(py, || self.0.encrypt(&secret.0, &x))))
     }
 
-    /// Decrypts every slot.
-    fn decrypt<'py>(&self, py: Python<'py>, secret: &SecretKey, x: &Ciphertext) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec(py, run(py, || self.0.decrypt(&secret.0, &x.0)))
+    /// Decrypts every slot. The errors in the values depend on the secret key: add noise to them before you show them to
+    /// anyone else.
+    fn decrypt<'py>(&self, py: Python<'py>, secret: &SecretKey, x: &Ciphertext) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        self.check([secret.1, x.1])?;
+        Ok(PyArray1::from_vec(py, run(py, || self.0.decrypt(&secret.0, &x.0))))
     }
 
     /// Encodes a public vector for the operations of one level.
@@ -235,38 +284,45 @@ impl Context {
         if level > self.0.top() {
             return Err(PyValueError::new_err("there is no such level"));
         }
-        Ok(Plaintext(run(py, || self.0.encode(x, level))))
+        Ok(Plaintext(run(py, || self.0.encode(&x, level)), self.0.chain().shape))
     }
 
     fn add(&self, py: Python, x: &Ciphertext, y: &Ciphertext) -> PyResult<Ciphertext> {
-        run(py, || self.0.add(&x.0, &y.0)).map(Ciphertext).map_err(refuse)
+        self.check([x.1, y.1])?;
+        self.compute(py, |c| c.add(&x.0, &y.0))
     }
 
     fn sub(&self, py: Python, x: &Ciphertext, y: &Ciphertext) -> PyResult<Ciphertext> {
-        run(py, || self.0.sub(&x.0, &y.0)).map(Ciphertext).map_err(refuse)
+        self.check([x.1, y.1])?;
+        self.compute(py, |c| c.sub(&x.0, &y.0))
     }
 
-    fn neg(&self, py: Python, x: &Ciphertext) -> Ciphertext {
-        Ciphertext(run(py, || self.0.neg(&x.0)))
+    fn neg(&self, py: Python, x: &Ciphertext) -> PyResult<Ciphertext> {
+        self.check([x.1])?;
+        self.compute(py, |c| Ok(c.neg(&x.0)))
     }
 
-    fn add_number(&self, py: Python, x: &Ciphertext, y: f64) -> Ciphertext {
-        Ciphertext(run(py, || self.0.add_number(&x.0, y)))
+    fn add_number(&self, py: Python, x: &Ciphertext, y: f64) -> PyResult<Ciphertext> {
+        self.check([x.1])?;
+        self.compute(py, |c| c.add_number(&x.0, y))
     }
 
     /// `x + y`, with `y` encoded at the level of `x`.
     fn add_plain(&self, py: Python, x: &Ciphertext, y: &Plaintext) -> PyResult<Ciphertext> {
-        run(py, || self.0.add_plain(&x.0, &y.0)).map(Ciphertext).map_err(refuse)
+        self.check([x.1, y.1])?;
+        self.compute(py, |c| c.add_plain(&x.0, &y.0))
     }
 
     /// `x - y`, with `y` encoded at the level of `x`.
     fn sub_plain(&self, py: Python, x: &Ciphertext, y: &Plaintext) -> PyResult<Ciphertext> {
-        run(py, || self.0.sub_plain(&x.0, &y.0)).map(Ciphertext).map_err(refuse)
+        self.check([x.1, y.1])?;
+        self.compute(py, |c| c.sub_plain(&x.0, &y.0))
     }
 
     /// `x` at a lower level.
     fn at_level(&self, py: Python, x: &Ciphertext, level: usize) -> PyResult<Ciphertext> {
-        run(py, || self.0.at_level(&x.0, level)).map(Ciphertext).map_err(refuse)
+        self.check([x.1])?;
+        self.compute(py, |c| c.at_level(&x.0, level))
     }
 
     /// The sum of `weight * x`, with one rescaling: computed at `level`, the result is one level lower. The terms may
@@ -281,8 +337,8 @@ impl Context {
         if terms.is_empty() || terms.len() != weights.len() {
             return Err(PyValueError::new_err("a sum needs one weight for each term"));
         }
-        let sum = || self.0.weighted_sum(&weighted(&terms, &weights), level);
-        run(py, sum).map(Ciphertext).map_err(refuse)
+        self.check(shapes(&[], &terms, &weights))?;
+        self.compute(py, |c| c.weighted_sum(&weighted(&terms, &weights), level))
     }
 
     /// The sum of `x * y` over the pairs, with one relinearization and one rescaling.
@@ -295,11 +351,11 @@ impl Context {
         if pairs.is_empty() {
             return Err(PyValueError::new_err("a sum needs at least one product"));
         }
-        let sum = || {
+        self.check(shapes(&pairs, &[], &[]).into_iter().chain([keys.1]))?;
+        self.compute(py, |c| {
             let pairs: Vec<_> = pairs.iter().map(|(x, y)| (&x.get().0, &y.get().0)).collect();
-            self.0.sum_of_products(&keys.0, &pairs)
-        };
-        run(py, sum).map(Ciphertext).map_err(refuse)
+            c.sum_of_products(&keys.0, &pairs)
+        })
     }
 
     /// The sum of `x * y` over the pairs and of `weight * x` over the terms, with one relinearization and one rescaling:
@@ -318,16 +374,17 @@ impl Context {
         if terms.len() != weights.len() || pairs.is_empty() && terms.is_empty() {
             return Err(PyValueError::new_err("a sum needs something to add, and one weight for each term"));
         }
-        let sum = || {
+        self.check(shapes(&pairs, &terms, &weights).into_iter().chain([keys.1]))?;
+        self.compute(py, |c| {
             let pairs: Vec<_> = pairs.iter().map(|(x, y)| (&x.get().0, &y.get().0)).collect();
-            self.0.sum(&keys.0, &pairs, &weighted(&terms, &weights), level)
-        };
-        run(py, sum).map(Ciphertext).map_err(refuse)
+            c.sum(&keys.0, &pairs, &weighted(&terms, &weights), level)
+        })
     }
 
     /// Rotates the slots to the left.
     fn rotate(&self, py: Python, keys: &EvaluationKeys, x: &Ciphertext, k: usize) -> PyResult<Ciphertext> {
-        run(py, || self.0.rotate(&keys.0, &x.0, k)).map(Ciphertext).map_err(refuse)
+        self.check([keys.1, x.1])?;
+        self.compute(py, |c| c.rotate(&keys.0, &x.0, k))
     }
 }
 

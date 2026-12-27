@@ -1,6 +1,7 @@
 //! Bytes of the parameters, keys and ciphertexts.
 
 use rayon::prelude::*;
+use zeroize::Zeroizing;
 
 use super::chain::{Chain, Shape};
 use super::cipher::Ciphertext;
@@ -8,21 +9,25 @@ use super::context::Context;
 use super::keys::{EvaluationKeys, Rotation, Secret, SwitchKey};
 use super::memory::Rows;
 use crate::sample::Seed;
-use crate::wire::{Kind, Malformed, Reader, Writer};
+use crate::wire::{Kind, Malformed, Reader, Writer, unpack_all};
 
 /// Writes residues, row after row.
 fn write_rows(w: &mut Writer, rows: &[u64]) {
     w.residues(rows);
 }
 
-/// Reads `tables.len()` rows, and checks every residue.
+/// Reads the first `count` rows, and checks every residue.
 fn read_rows(c: &Context, r: &mut Reader, count: usize) -> Result<Rows, Malformed> {
-    let rows = r.residues(count.checked_mul(c.size()).ok_or(Malformed)?)?;
-    let valid = |(i, row): (usize, &[u64])| {
+    let n = c.size(); // a multiple of 4: every row starts at a byte
+    let raw = r.packed(count.checked_mul(n).ok_or(Malformed)?)?;
+    let mut rows = Rows::unspecified(count * n);
+    let read = |(i, (row, raw)): (usize, (&mut [u64], &[u8]))| {
         let q = c.tables()[i].modulus().value();
-        row.iter().all(|&x| x < q)
+        unpack_all(raw, row)?;
+        if row.iter().fold(true, |valid, &x| valid & (x < q)) { Ok(()) } else { Err(Malformed) }
     };
-    if rows.par_chunks_exact(c.size()).enumerate().all(valid) { Ok(Rows::copied(&rows)) } else { Err(Malformed) }
+    rows.par_chunks_exact_mut(n).zip(raw.par_chunks_exact(raw.len() / count)).enumerate().try_for_each(read)?;
+    Ok(rows)
 }
 
 impl Shape {
@@ -52,10 +57,10 @@ impl Shape {
 
 impl Secret {
     /// The bytes to store. Anyone who reads them can decrypt.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::new(Kind::Secret);
+    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
+        let mut w = Writer::with_capacity(Kind::Secret, 32);
         w.bytes(self.seed().as_bytes());
-        w.finish()
+        Zeroizing::new(w.finish())
     }
 
     /// Reads [`Secret::to_bytes`].
@@ -165,7 +170,7 @@ mod tests {
     fn everything_survives_the_bytes() {
         let shape = Shape { n: 1 << 10, depth: 2, scale_bits: 40, base_bits: 60, special: 2, special_bits: 50 };
         assert_eq!(Shape::from_bytes(&shape.to_bytes()), Ok(shape));
-        let c = Context::new(shape).unwrap();
+        let c = Context::new(shape, None).unwrap();
         let s = Secret::from_bytes(&c, &Secret::random(&c).to_bytes()).unwrap();
         let keys = EvaluationKeys::new(&c, &s, &[3, 700]);
         let sent = keys.to_bytes();
@@ -184,9 +189,8 @@ mod tests {
 
     #[test]
     fn damaged_bytes_are_refused() {
-        let c =
-            Context::new(Shape { n: 1 << 10, depth: 1, scale_bits: 40, base_bits: 60, special: 1, special_bits: 50 })
-                .unwrap();
+        let shape = Shape { n: 1 << 10, depth: 1, scale_bits: 40, base_bits: 60, special: 1, special_bits: 50 };
+        let c = Context::new(shape, None).unwrap();
         let s = Secret::random(&c);
         let ciphertext = c.encrypt(&s, &[1.0]).to_bytes();
         let keys = EvaluationKeys::new(&c, &s, &[1]).to_bytes();

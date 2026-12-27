@@ -32,7 +32,7 @@ fn main() {
             chain.digits.len(),
             chain.modulus_bits()
         );
-        let c = Context::from_chain(chain);
+        let c = Context::new(chain.shape, Some(Security::Bits128)).expect("the chain is secure");
         let s = Secret::random(&c);
         let keys = EvaluationKeys::new(&c, &s, &[1]);
         let v: Vec<f64> = (0..c.slots()).map(|i| (i as f64).sin()).collect();

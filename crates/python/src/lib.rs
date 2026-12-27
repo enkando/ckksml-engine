@@ -8,6 +8,7 @@ use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArra
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
+use zeroize::Zeroizing;
 
 fn refuse(error: linear::Error) -> PyErr {
     PyValueError::new_err(error.to_string())
@@ -115,12 +116,13 @@ impl LinearClient {
 
     /// Encrypts a matrix of samples, of shape (n_samples, n_features).
     fn encrypt<'py>(&self, py: Python<'py>, x: PyReadonlyArray2<f64>) -> PyResult<Bound<'py, PyBytes>> {
-        let x = rows(&x);
+        let x = Zeroizing::new(rows(&x));
         let request = py.detach(|| self.0.encrypt(&x).map(|r| r.to_bytes())).map_err(refuse)?;
         Ok(PyBytes::new(py, &request))
     }
 
-    /// Decrypts a response into scores of shape (n_samples, n_outputs).
+    /// Decrypts a response into scores of shape (n_samples, n_outputs). Their errors depend on the secret key: add noise
+    /// to them before you show them to anyone else.
     fn decrypt<'py>(&self, py: Python<'py>, response: &[u8]) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let decrypt = || {
             let response = linear::Response::from_bytes(response)?;

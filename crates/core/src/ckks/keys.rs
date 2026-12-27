@@ -120,8 +120,12 @@ impl EvaluationKeys {
         let rotation = |&k: &usize| {
             // the switch happens before the rotation, which must give the secret back
             let back = c.permutation(c.rotation(c.slots() - k));
-            let rows = secret.rows.chunks_exact(c.size()).flat_map(|r| back.iter().map(|&i| r[i as usize]));
-            let key = SwitchKey::new(c, &secret.rows, &Zeroizing::new(rows.collect::<Vec<u64>>()));
+            let mut rows = Zeroizing::new(vec![0; secret.rows.len()]);
+            c.for_rows(&mut rows, |i, row| {
+                let from = &secret.rows[i * c.size()..][..c.size()];
+                row.iter_mut().zip(&back).for_each(|(x, &j)| *x = from[j as usize]);
+            });
+            let key = SwitchKey::new(c, &secret.rows, &rows);
             (k, Rotation { key, order: c.permutation(c.rotation(k)) })
         };
         Self { relinearization, rotations: steps.iter().map(rotation).collect() }

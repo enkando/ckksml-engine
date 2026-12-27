@@ -3,6 +3,9 @@
 //! Every ciphertext of a level has the scale of that level. The operations with a product take whole sums, so that a
 //! sum costs one relinearization and one rescaling however many products it has.
 
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+
 use zeroize::Zeroizing;
 
 use super::context::Context;
@@ -61,6 +64,8 @@ pub enum Error {
     NoRotation(usize),
     /// A public vector was encoded for another level.
     OtherLevel,
+    /// A public number is not finite, or too large for the parameters.
+    BadNumber,
 }
 
 impl std::fmt::Display for Error {
@@ -69,11 +74,17 @@ impl std::fmt::Display for Error {
             Self::NoLevelLeft => write!(f, "the computation is deeper than its parameters allow"),
             Self::NoRotation(k) => write!(f, "there is no key to rotate by {k} slots"),
             Self::OtherLevel => write!(f, "the vector was encoded for another level"),
+            Self::BadNumber => write!(f, "a number is too large or not finite"),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+/// The nearest integer to a scaled public number.
+fn integer(x: f64) -> Result<i128, Error> {
+    if x.abs() < 2_f64.powi(100) { Ok(x.round() as i128) } else { Err(Error::BadNumber) }
+}
 
 /// Slots of the blocks in which sums of 128-bit products are accumulated.
 const BLOCK: usize = 512;
@@ -171,8 +182,8 @@ impl Context {
     }
 
     /// `x + value`, the same public value in every slot.
-    pub fn add_number(&self, x: &Ciphertext, value: f64) -> Ciphertext {
-        let value = (value * self.scale(x.level)).round() as i128;
+    pub fn add_number(&self, x: &Ciphertext, value: f64) -> Result<Ciphertext, Error> {
+        let value = integer(value * self.scale(x.level))?;
         let mut out = x.clone();
         out.seed = None;
         self.for_rows(&mut out.c0, |i, row| {
@@ -180,7 +191,7 @@ impl Context {
             let v = m.from_integer(value);
             row.iter_mut().for_each(|a| *a = m.add(*a, v));
         });
-        out
+        Ok(out)
     }
 
     /// `x + y`, with `y` encoded at the level of `x`.
@@ -233,7 +244,7 @@ impl Context {
         }
         let scale = self.scale(level);
         let number = |&(x, w): &(&Ciphertext, Weight)| match w {
-            Weight::Number(w) => Ok((w * scale * (scale / self.scale(x.level))).round() as i128),
+            Weight::Number(w) => integer(w * scale * (scale / self.scale(x.level))),
             Weight::Vector(p) if p.level == level && x.level == level => Ok(0),
             Weight::Vector(_) => Err(Error::OtherLevel),
         };
@@ -301,10 +312,16 @@ impl Context {
             return Err(Error::NoLevelLeft);
         }
         if levels().any(|l| l > level) {
-            let lowered = |x: &Ciphertext| self.at_level(x, level);
-            let pairs: Vec<_> =
-                products.iter().map(|(x, y)| Ok((lowered(x)?, lowered(y)?))).collect::<Result<_, Error>>()?;
-            return self.sum(keys, &pairs.iter().map(|(x, y)| (x, y)).collect::<Vec<_>>(), terms, level);
+            // each ciphertext once, however many products it is in
+            let mut lowered: BTreeMap<*const Ciphertext, Ciphertext> = BTreeMap::new();
+            for x in products.iter().flat_map(|&(x, y)| [x, y]).filter(|x| x.level > level) {
+                if let Entry::Vacant(entry) = lowered.entry(x) {
+                    entry.insert(self.at_level(x, level)?);
+                }
+            }
+            let at = |x| lowered.get(&std::ptr::from_ref(x)).unwrap_or(x);
+            let pairs: Vec<_> = products.iter().map(|&(x, y)| (at(x), at(y))).collect();
+            return self.sum(keys, &pairs, terms, level);
         }
         let (n, count) = (self.size(), self.count(level));
         // d0 + d1 s + d2 s^2
@@ -456,7 +473,8 @@ mod tests {
     }
 
     fn setup(depth: usize, scale_bits: u32, (special, special_bits): (usize, u32)) -> Setup {
-        let c = Context::new(Shape { n: 1 << 11, depth, scale_bits, base_bits: 60, special, special_bits }).unwrap();
+        let c =
+            Context::new(Shape { n: 1 << 11, depth, scale_bits, base_bits: 60, special, special_bits }, None).unwrap();
         let s = Secret::random(&c);
         let keys = EvaluationKeys::new(&c, &s, &[1, 5, 1023]);
         let x = (0..c.slots()).map(|i| (i as f64 * 0.37).sin()).collect();
@@ -479,7 +497,21 @@ mod tests {
         check(&t, &t.c.add(&x, &y).unwrap(), 1e-8, |i| t.x[i] + t.y[i]);
         check(&t, &t.c.sub(&x, &y).unwrap(), 1e-8, |i| t.x[i] - t.y[i]);
         check(&t, &t.c.neg(&x), 1e-8, |i| -t.x[i]);
-        check(&t, &t.c.add_number(&x, -2.5), 1e-8, |i| t.x[i] - 2.5);
+        check(&t, &t.c.add_number(&x, -2.5).unwrap(), 1e-8, |i| t.x[i] - 2.5);
+        for bad in [f64::NAN, f64::INFINITY, 1e30] {
+            assert_eq!(t.c.add_number(&x, bad).err(), Some(Error::BadNumber));
+            assert_eq!(t.c.weighted_sum(&[(&x, Weight::Number(bad))], 3).err(), Some(Error::BadNumber));
+        }
+    }
+
+    #[test]
+    fn factors_from_higher_levels() {
+        let t = setup(3, 40, (1, 50));
+        let (x, y) = (t.c.encrypt(&t.s, &t.x), t.c.encrypt(&t.s, &t.y));
+        let low = t.c.at_level(&y, 1).unwrap();
+        let sum = t.c.sum_of_products(&t.keys, &[(&x, &x), (&x, &low), (&low, &y)]).unwrap();
+        assert_eq!(sum.level(), 0);
+        check(&t, &sum, 1e-7, |i| t.x[i] * t.x[i] + t.x[i] * t.y[i] + t.y[i] * t.y[i]);
         let y = t.c.encode(&t.y, 3);
         check(&t, &t.c.add_plain(&x, &y).unwrap(), 1e-8, |i| t.x[i] + t.y[i]);
         check(&t, &t.c.sub_plain(&x, &y).unwrap(), 1e-8, |i| t.x[i] - t.y[i]);

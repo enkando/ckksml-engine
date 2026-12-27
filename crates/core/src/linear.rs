@@ -17,13 +17,17 @@
 //! * [`Layout::Features`]: each polynomial holds one feature of up to `n` samples. The response is smaller for many
 //!   samples, because all of them share one polynomial for each output.
 //!
-//! Only the coefficients of `b` that hold results are returned. The others would reveal partial sums of the weights.
+//! Only the coefficients of `b` that hold results are returned, because the others are not needed. This does not hide the
+//! model: the client knows the polynomials `a`, so it can compute the weights from the response of the server.
 
 use std::fmt;
+use std::sync::OnceLock;
 
 use zeroize::Zeroizing;
 
+use crate::ckks::integers::round;
 use crate::modulus::{MAX_BITS, Modulus, Wide};
+use crate::ntt::Ntt;
 use crate::ring::{Ring, SecretKey};
 use crate::sample::{SIGMA, Seed};
 use crate::security::Security;
@@ -117,6 +121,8 @@ pub struct Server {
     weights: Vec<Vec<u64>>,
     /// For each prime, the intercepts by output.
     intercepts: Vec<Vec<u64>>,
+    /// For each prime and output, the transform of the polynomial of the weights in [`Layout::Samples`], once needed.
+    polynomials: OnceLock<Vec<Vec<u64>>>,
 }
 
 /// Encrypted samples.
@@ -192,15 +198,17 @@ impl Plan {
         }
         // the score error is input_error / input_scale + weight_error / weight_scale
         let input_error = 0.5 * sum + DEVIATIONS * SIGMA * norm;
-        let weight_error = 0.5 * features as f64 * 1.01 + 0.5;
+        // the rounding of a weight counts once for the input and once for its encryption error
+        let weight_error = |input_scale: f64| 0.5 * features as f64 * (1.0 + DEVIATIONS * SIGMA / input_scale) + 0.5;
+        let usual = weight_error(MAX_SCALED);
         for (n, count) in RINGS {
             let Some(ring) = Ring::new(n, count, security) else { continue };
             // the product of the scales is as large as the scores and their error leave room for
             let room = ring.modulus() as f64 / 2.0 / ((bound + precision) * 1.001);
-            let input_scale = if input_error > 0.0 { (input_error * room / weight_error).sqrt() } else { MAX_SCALED };
+            let input_scale = if input_error > 0.0 { (input_error * room / usual).sqrt() } else { MAX_SCALED };
             let input_scale = input_scale.min(MAX_SCALED).min(room);
             let weight_scale = (room / input_scale).min(if top > 0.0 { MAX_SCALED / top } else { f64::INFINITY });
-            let error = input_error / input_scale + weight_error / weight_scale;
+            let error = input_error / input_scale + weight_error(input_scale) / weight_scale;
             if input_scale < 1.0 || weight_scale < 1.0 || error > precision {
                 continue;
             }
@@ -391,7 +399,8 @@ fn stream(group: usize, features: usize, feature: usize, primes: usize, prime: u
 impl Client {
     /// The bytes to store. They hold the secret key: anyone who reads them can decrypt.
     pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
-        let mut out = Writer::new(Kind::LinearClient);
+        // it must not grow: the memory it would leave behind has the key
+        let mut out = Writer::with_capacity(Kind::LinearClient, 32 + self.spec.to_bytes().len());
         out.bytes(self.key.seed().as_bytes());
         self.spec.write(&mut out);
         Zeroizing::new(out.finish())
@@ -417,18 +426,15 @@ impl Client {
         }
         let (seed, secret) = (Seed::random(), Seed::random());
         let mut errors = secret.sampler(0);
-        let scaled: Zeroizing<Vec<i64>> = Zeroizing::new(
-            samples
-                .iter()
-                .flat_map(|x| x.iter().enumerate())
-                .map(|(f, &x)| {
-                    let half = self.spec.upper[f] / 2.0 - self.spec.lower[f] / 2.0;
-                    let middle = f64::midpoint(self.spec.lower[f], self.spec.upper[f]);
-                    let u = if half > 0.0 { ((x - middle) / half).clamp(-1.0, 1.0) } else { 0.0 };
-                    (u * self.spec.input_scale).round() as i64 + errors.gaussian()
-                })
-                .collect(),
-        );
+        let mut scaled = Zeroizing::new(vec![0; samples.len() * features]);
+        for (out, x) in scaled.chunks_exact_mut(features).zip(samples) {
+            for (f, (out, &x)) in out.iter_mut().zip(x).enumerate() {
+                let half = self.spec.upper[f] / 2.0 - self.spec.lower[f] / 2.0;
+                let middle = f64::midpoint(self.spec.lower[f], self.spec.upper[f]);
+                let u = if half > 0.0 { ((x - middle) / half).clamp(-1.0, 1.0) } else { 0.0 };
+                *out = round(u * self.spec.input_scale) as i64 + errors.gaussian();
+            }
+        }
         let (kind, group_size) = layout(n, features, samples.len());
         let primes = self.spec.ring.tables().len();
         let mut values = Vec::with_capacity(primes);
@@ -513,7 +519,24 @@ impl Server {
         let weights = moduli().map(|m| scaled_weights.iter().map(|&w| m.from_signed(w)).collect()).collect();
         let residues = |m: Modulus| scaled_intercepts.iter().map(move |b| b.rem_euclid(i128::from(m.value())) as u64);
         let intercepts = moduli().map(|m| residues(m).collect()).collect();
-        Self { weights, intercepts, spec, scaled_weights, scaled_intercepts }
+        Self { weights, intercepts, spec, scaled_weights, scaled_intercepts, polynomials: OnceLock::new() }
+    }
+
+    /// The transforms of `sum_f w_f X^-f`, which moves the score of sample `s` to coefficient `s * features`.
+    fn polynomials(&self) -> &[Vec<u64>] {
+        let (n, features) = (self.spec.ring.size(), self.spec.lower.len());
+        self.polynomials.get_or_init(|| {
+            let of_prime = |(table, weights): (&Ntt, &Vec<u64>)| {
+                let mut out = vec![0; weights.len() / features * n];
+                for (c, w) in out.chunks_exact_mut(n).zip(weights.chunks_exact(features)) {
+                    c[0] = w[0];
+                    (1..features).for_each(|f| c[n - f] = table.modulus().neg(w[f]));
+                    table.forward(c);
+                }
+                out
+            };
+            self.spec.ring.tables().iter().zip(&self.weights).map(of_prime).collect()
+        })
     }
 
     /// The bytes to store. They hold the model.
@@ -567,17 +590,9 @@ impl Server {
             response.masks.push(match kind {
                 Layout::Samples => {
                     request.seed.sampler(stream(0, features, 0, primes, p)).uniform(m, &mut a);
-                    rows()
-                        .flat_map(|w| {
-                            // the polynomial sum_f w_f X^-f moves the score of sample s to coefficient s * features
-                            let mut c = vec![0; n];
-                            c[0] = w[0];
-                            (1..features).for_each(|f| c[n - f] = m.neg(w[f]));
-                            table.forward(&mut c);
-                            c.iter_mut().zip(&a).for_each(|(x, &y)| *x = wide.reduce(u128::from(*x) * u128::from(y)));
-                            c
-                        })
-                        .collect()
+                    let polynomials = self.polynomials()[p].chunks_exact(n);
+                    let product = |(&x, &y)| wide.reduce(u128::from(x) * u128::from(y));
+                    polynomials.flat_map(|c| c.iter().zip(&a).map(product)).collect()
                 }
                 Layout::Features => {
                     let outputs = self.intercepts[p].len();
@@ -681,6 +696,24 @@ mod tests {
                 assert!(difference <= plan.error(), "{features} {outputs} {samples}: {difference} > {}", plan.error());
             }
         }
+    }
+
+    #[test]
+    fn the_bound_holds_when_the_inputs_have_a_small_scale() {
+        // a large intercept takes the room of the inputs: the encryption errors are not small next to them
+        let features = 40;
+        let model = Model {
+            weights: vec![vec![1.0; features]],
+            intercepts: vec![1e10],
+            lower: vec![-1.0; features],
+            upper: vec![1.0; features],
+        };
+        let plan = model.plan(20.0).unwrap();
+        let (input_error, scale) = (0.5 * 40.0 + 8.0 * SIGMA * 40_f64.sqrt(), plan.spec.input_scale);
+        let weight_error = 0.5 * 40.0 * (1.0 + 8.0 * SIGMA / scale) + 0.5;
+        let expected = input_error / scale + weight_error / plan.spec.weight_scale;
+        assert!(scale < 2552.0 && (plan.error() / expected - 1.0).abs() < 1e-9, "{scale}");
+        assert!(model.difference(&plan, &model.samples(300)) <= plan.error());
     }
 
     #[test]

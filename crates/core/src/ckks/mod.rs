@@ -6,7 +6,7 @@ mod cipher;
 mod context;
 mod convert;
 mod embedding;
-mod integers;
+pub(crate) mod integers;
 mod keys;
 mod memory;
 mod vector;

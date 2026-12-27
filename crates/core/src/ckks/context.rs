@@ -15,6 +15,7 @@ use super::integers::Integers;
 use super::memory::Rows;
 use crate::modulus::{Factor, Modulus, Wide, reduce_once};
 use crate::ntt::Ntt;
+use crate::security::Security;
 
 /// Below this number of residues, cheap loops run on one thread.
 const PARALLEL: usize = 1 << 16;
@@ -58,13 +59,15 @@ pub struct Context {
 }
 
 impl Context {
-    /// The tables of `shape`, or `None` when no chain has it.
-    pub fn new(shape: Shape) -> Option<Self> {
-        Chain::new(shape).map(Self::from_chain)
+    /// The tables of `shape`, or `None` when no chain has it or when it does not reach `security`. `None` as the
+    /// security accepts any modulus, for tests.
+    pub fn new(shape: Shape, security: Option<Security>) -> Option<Self> {
+        let secure = |chain: &Chain| security.is_none_or(|level| chain.is_secure(level));
+        Chain::new(shape).filter(secure).map(Self::from_chain)
     }
 
-    /// The tables of a chain.
-    pub fn from_chain(chain: Chain) -> Self {
+    /// The tables of a chain, whose security was checked.
+    pub(super) fn from_chain(chain: Chain) -> Self {
         let moduli: Vec<Modulus> = chain.primes.iter().chain(&chain.special).map(|&q| Modulus::new(q)).collect();
         let (primes, special) = moduli.split_at(chain.primes.len());
         let raise = (0..primes.len()).map(|i| {
@@ -282,8 +285,17 @@ mod tests {
     use super::*;
 
     fn context() -> Context {
-        Context::new(Shape { n: 1 << 10, depth: 4, scale_bits: 40, base_bits: 60, special: 2, special_bits: 50 })
+        Context::new(Shape { n: 1 << 10, depth: 4, scale_bits: 40, base_bits: 60, special: 2, special_bits: 50 }, None)
             .unwrap()
+    }
+
+    #[test]
+    fn insecure_parameters_need_an_explicit_choice() {
+        let shape = Shape { n: 1 << 12, depth: 3, scale_bits: 40, base_bits: 60, special: 2, special_bits: 50 };
+        assert!(Context::new(shape, Some(Security::Bits128)).is_none());
+        assert!(Context::new(shape, None).is_some());
+        let chosen = Chain::choose(&[1 << 14], 3, 40, 60, Some(Security::Bits192)).unwrap();
+        assert!(Context::new(chosen.shape, Some(Security::Bits192)).is_some());
     }
 
     #[test]

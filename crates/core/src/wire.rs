@@ -43,7 +43,14 @@ pub struct Writer(Vec<u8>);
 impl Writer {
     /// Starts an object.
     pub fn new(kind: Kind) -> Self {
-        let mut out = MAGIC.to_vec();
+        Self::with_capacity(kind, 0)
+    }
+
+    /// Starts an object with `capacity` bytes more. An object with a secret must not grow beyond them, because the
+    /// memory that it leaves behind is not erased.
+    pub fn with_capacity(kind: Kind, capacity: usize) -> Self {
+        let mut out = Vec::with_capacity(6 + capacity);
+        out.extend(MAGIC);
         out.extend([VERSION, kind as u8]);
         Self(out)
     }
@@ -121,22 +128,15 @@ impl<'a> Reader<'a> {
 
     /// The next `count` residues, below `2^MAX_BITS`.
     pub fn residues(&mut self, count: usize) -> Result<Vec<u64>, Malformed> {
-        let raw = self.bytes(count.checked_mul(MAX_BITS as usize).ok_or(Malformed)?.div_ceil(8))?;
-        let (blocks, rest) = raw.as_chunks();
-        let mut out = Vec::with_capacity(count.next_multiple_of(4));
-        blocks.iter().for_each(|block| out.extend(unpack(block)));
-        if !rest.is_empty() {
-            let mut block = [0; 25];
-            block[..rest.len()].copy_from_slice(rest);
-            out.extend(unpack(&block));
-        }
-        // the padding of the last byte must be zero, so equal objects have equal bytes
-        if out[count..].iter().all(|&x| x == 0) {
-            out.truncate(count);
-            Ok(out)
-        } else {
-            Err(Malformed)
-        }
+        let raw = self.packed(count)?;
+        let mut out = vec![0; count];
+        unpack_all(raw, &mut out)?;
+        Ok(out)
+    }
+
+    /// The bytes of the next `count` residues, for [`unpack_all`].
+    pub fn packed(&mut self, count: usize) -> Result<&'a [u8], Malformed> {
+        self.bytes(count.checked_mul(MAX_BITS as usize).ok_or(Malformed)?.div_ceil(8))
     }
 
     /// Ends the reading: nothing may be left.
@@ -153,6 +153,23 @@ fn pack([a, b, c, d]: [u64; 4]) -> [u8; 25] {
     out[16..24].copy_from_slice(&(c >> 28 | d << 22).to_le_bytes());
     out[24] = (d >> 42) as u8;
     out
+}
+
+/// Writes the residues of [`Reader::packed`] in `out`.
+pub fn unpack_all(raw: &[u8], out: &mut [u64]) -> Result<(), Malformed> {
+    let (blocks, rest) = raw.as_chunks();
+    let (out, last) = out.as_chunks_mut();
+    blocks.iter().zip(out).for_each(|(block, out)| *out = unpack(block));
+    if rest.is_empty() {
+        return Ok(());
+    }
+    let mut block = [0; 25];
+    block[..rest.len()].copy_from_slice(rest);
+    let end = unpack(&block);
+    let (values, padding) = end.split_at(last.len());
+    last.copy_from_slice(values);
+    // the padding of the last byte must be zero, so equal objects have equal bytes
+    if padding.iter().all(|&x| x == 0) { Ok(()) } else { Err(Malformed) }
 }
 
 /// Undoes [`pack`].

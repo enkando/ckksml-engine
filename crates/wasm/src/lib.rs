@@ -118,14 +118,34 @@ impl Client {
     /// Encrypts a vector. Missing slots are zero.
     pub fn encrypt(&self, values: Vec<f64>) -> Result<Vec<u8>, JsError> {
         let values = Zeroizing::new(values);
-        let largest = values.iter().fold(0.0_f64, |m, v| if v.is_nan() { f64::INFINITY } else { m.max(v.abs()) });
         if values.len() > self.context.slots() {
             return Err(JsError::new("the vector has more values than there are slots"));
         }
+        self.check(&values)?;
+        Ok(self.context.encrypt(&self.secret, &values).to_bytes())
+    }
+
+    /// Encrypts vectors of `period` values each, given one after the other, in as few ciphertexts as possible. The
+    /// ciphertexts have the same length and follow one another. `period` is a power of two, and the server gets one
+    /// ciphertext for each vector, which repeats it in all the slots.
+    #[wasm_bindgen(js_name = encryptPacked)]
+    pub fn encrypt_packed(&self, values: Vec<f64>, period: usize) -> Result<Vec<u8>, JsError> {
+        let values = Zeroizing::new(values);
+        if self.context.packed_vectors(period) == 0 || values.is_empty() || !values.len().is_multiple_of(period) {
+            return Err(JsError::new("the slots cannot repeat vectors of this length"));
+        }
+        self.check(&values)?;
+        let vectors: Vec<&[f64]> = values.chunks_exact(period).collect();
+        let packed = self.context.encrypt_packed(&self.secret, &vectors);
+        Ok(packed.iter().flat_map(ckks::Ciphertext::to_bytes).collect())
+    }
+
+    fn check(&self, values: &[f64]) -> Result<(), JsError> {
+        let largest = values.iter().fold(0.0_f64, |m, v| if v.is_nan() { f64::INFINITY } else { m.max(v.abs()) });
         if largest * self.context.scale(self.context.top()) >= 2_f64.powi(95) {
             return Err(JsError::new("the vector has values that are too large or not finite"));
         }
-        Ok(self.context.encrypt(&self.secret, &values).to_bytes())
+        Ok(())
     }
 
     /// Decrypts every slot.

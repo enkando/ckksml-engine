@@ -78,6 +78,39 @@ jobs:
       - run: python -m pip install . pytest
       - run: test -z "$(gofmt -l .)" && go vet . && go build -o "$RUNNER_TEMP/lattigo" .
         working-directory: interop/lattigo
-      - run: python -m pytest python/tests/test_lattigo.py
+      - run: python -m pytest python/tests/test_interop.py -k lattigo
         env:
           CKKSML_ENGINE_LATTIGO: ${{ runner.temp }}/lattigo
+
+  openfhe:
+    name: ciphertexts read by OpenFHE
+    runs-on: ubuntu-24.04
+    env:
+      OPENFHE: v1.6.2
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - uses: actions/cache@v6
+        id: library
+        with:
+          path: ~/openfhe
+          key: openfhe-${{ env.OPENFHE }}-${{ runner.os }}-${{ runner.arch }}
+      - if: steps.library.outputs.cache-hit != 'true'
+        run: |
+          git clone --quiet --depth 1 --branch "$OPENFHE" https://github.com/openfheorg/openfhe-development.git "$RUNNER_TEMP/source"
+          git -C "$RUNNER_TEMP/source" submodule update --quiet --init --depth 1 third-party/cereal
+          cmake -S "$RUNNER_TEMP/source" -B "$RUNNER_TEMP/build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/openfhe" \
+            -DBUILD_SHARED=ON -DBUILD_STATIC=OFF -DBUILD_UNITTESTS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_BENCHMARKS=OFF \
+            -DBUILD_EXTRAS=OFF -DGIT_SUBMOD_AUTO=OFF
+          cmake --build "$RUNNER_TEMP/build" --parallel "$(nproc)"
+          cmake --install "$RUNNER_TEMP/build"
+      - run: |
+          cmake -S interop/openfhe -B "$RUNNER_TEMP/program" -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$HOME/openfhe"
+          cmake --build "$RUNNER_TEMP/program"
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: python -m pip install . pytest
+      - run: python -m pytest python/tests/test_interop.py -k openfhe
+        env:
+          CKKSML_ENGINE_OPENFHE: ${{ runner.temp }}/program/openfhe

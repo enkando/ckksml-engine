@@ -163,9 +163,9 @@ values take a constant time, or that the memory of a key is erased.
 ## Correctness
 
 - Every transform and sampler is compared with a direct, slow computation.
-- A second client, written with Lattigo from the byte format (`interop/lattigo`), decrypts what the engine encrypts and
-  computes, for linear models and for the operations of the others, and the engine computes on what that client
-  encrypts.
+- Two more clients, written from the byte format with Lattigo and with OpenFHE (`interop`), decrypt what the engine
+  encrypts and computes, and the engine computes on what they encrypt. The one with Lattigo covers linear models and the
+  operations of the others, and the one with OpenFHE the latter.
 - The lattice estimator gives the cost of the known attacks on the largest modulus of every ring, in each change of the
   limits and once a month with its newest version (`ci/security.py`).
 - Each model must give the same predictions as its simulation in ckksml.

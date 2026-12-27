@@ -9,7 +9,7 @@ publish.workspace = true
 
 [dependencies]
 getrandom = "0.4"
-rand_chacha = "0.10"
+chacha20 = { version = "0.10", default-features = false, features = ["rng", "zeroize"] }
 rayon = "1.11"
 zeroize = { version = "1.9", features = ["derive"] }
 

@@ -3,8 +3,8 @@
 //! Uniform polynomials are public. Ternary and Gaussian values are secret, so their samplers take the same steps
 //! whatever the result.
 
-use rand_chacha::ChaCha20Rng;
-use rand_chacha::rand_core::{Rng, SeedableRng};
+use chacha20::ChaCha20Rng;
+use chacha20::rand_core::{Rng, SeedableRng};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::modulus::Modulus;
@@ -79,7 +79,7 @@ impl Seed {
     }
 }
 
-/// A source of random values.
+/// A source of random values, erased from memory when dropped.
 pub struct Sampler(ChaCha20Rng);
 
 impl Sampler {
@@ -119,6 +119,13 @@ mod tests {
     use crate::modulus::primes;
 
     const COUNT: usize = 400_000;
+
+    #[test]
+    fn seeds_and_generators_are_erased() {
+        fn erased<T: ZeroizeOnDrop>() {}
+        erased::<Seed>();
+        erased::<ChaCha20Rng>();
+    }
 
     #[test]
     fn the_tail_table_is_the_discrete_gaussian() {

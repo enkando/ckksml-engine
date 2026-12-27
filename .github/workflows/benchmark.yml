@@ -10,9 +10,15 @@ on:
         type: choice
         options: [models, neighbours, timing]
         default: models
+      ckksml:
+        description: Branch, tag or commit of ckksml
+        default: main
 
 permissions:
   contents: read
+
+env:
+  CKKSML: ${{ inputs.ckksml }}
 
 jobs:
   models:
@@ -31,7 +37,7 @@ jobs:
         with:
           python-version: "3.13"
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: pip install . "ckksml[all-backends] @ git+https://github.com/enkando/ckksml"
+      - run: pip install . "ckksml[all-backends] @ git+https://github.com/enkando/ckksml@$CKKSML"
       - run: grep -m1 "model name" /proc/cpuinfo || lscpu | grep "Model name"
       - run: python benchmarks/models.py --threads ${{ matrix.threads }}
 
@@ -50,7 +56,7 @@ jobs:
         with:
           python-version: "3.13"
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: pip install . "ckksml @ git+https://github.com/enkando/ckksml"
+      - run: pip install . "ckksml @ git+https://github.com/enkando/ckksml@$CKKSML"
       - run: python benchmarks/neighbours.py
 
   timing:

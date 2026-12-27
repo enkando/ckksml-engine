@@ -104,7 +104,7 @@ def test_parameters_are_secure():
     with pytest.raises(ValueError, match="not secure enough"):
         ckks.Context(1 << 12, 3, 40, 60, 2, 50, 128)
     n, *special = ckks.choose(RINGS, 8, 40, 60, 128)
-    assert ckks.Context(n, 8, 40, 60, *special, 128).modulus_bits <= {1 << 14: 438, 1 << 15: 881}[n]
+    assert ckks.Context(n, 8, 40, 60, *special, 128).modulus_bits <= {1 << 14: 430, 1 << 15: 868}[n]
     assert ckks.choose([1 << 12], 8, 40, 60, 128) is None
     assert ckks.choose([1 << 12], 8, 40, 60, None) is not None
 

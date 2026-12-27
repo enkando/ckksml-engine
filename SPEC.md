@@ -41,8 +41,9 @@ everything that the model does:
 - Ring `Z[X] / (X^n + 1)`, with `n` from 2^11 to 2^13 for linear models and from 2^12 to 2^17 for the others.
 - Residue number system with primes of at most 50 bits, which suits the vector units of x86-64 and ARM processors.
 - Uniform ternary secret and discrete Gaussian errors with standard deviation 3.19.
-- The size of the modulus for each `n` is bounded for at least 128 bits of classical security. Parameters above the
-  bound are refused.
+- The size of the modulus for each `n` is bounded for at least 128 bits of classical security, by the estimated cost of
+  the known attacks. Parameters above the bound are refused. The bounds are a few bits below the tables of the
+  Homomorphic Encryption Security Standard (2018), which were computed with the attacks of that year.
 - Fresh ciphertexts are encrypted with the secret key. Their random part comes from one 32-byte seed for each request.
 - Each model asks only for the evaluation keys it uses. A linear model that returns scores needs none.
 

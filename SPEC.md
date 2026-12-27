@@ -120,11 +120,14 @@ Trees and support vector machines take vectors that repeat a few values, one for
 vector is a polynomial in a power of `X`, and its other coefficients are free:
 
 - With `s` slots, `m` vectors of `p` values, `m` a power of two and `m p <= s`, vector `j` is in the coefficients of
-  `X^(j s / (m p) + i s / p)`, at `1 / m` of the scale of the top level.
+  `X^(r(j) s / (m p) + i s / p)`, at `1 / m` of the scale of the top level, where `r(j)` has the `log2 m` bits of `j` in
+  reverse order.
 - The server separates them in `log2 m` stages, as in SealPIR (Angel, Chen, Laine and Setty, IEEE S&P 2018). Stage `k`
   rotates by `p m / 2^(k + 1)` slots. The sum with the rotation has the even vectors, and the difference, times a power of
   `X`, the odd ones. Each stage doubles the message, so the vectors end at the scale of the level. No level is used.
-- `m` vectors take at most `m - 1` rotations, and the keys of `log2 m` of them.
+- `m` vectors take at most `m - 1` rotations, and the keys of `log2 m` of them. With the bits reversed, the first stage
+  separates the first half of the vectors from the second one, so the server skips every stage whose vectors the model
+  does not read.
 
 The server learns the number of vectors and their length, as it does when each one has a ciphertext.
 

@@ -1,21 +1,23 @@
 """Checks the largest moduli of the engine with the lattice estimator (github.com/malb/lattice-estimator).
 
-    sage -python ci/security.py --estimator lattice-estimator --bits 128
+    sage -python ci/security.py --estimator lattice-estimator --ring 15 --bits 128
 
 It reads the limits from ``crates/core/src/security.rs`` and estimates the cost of the known attacks on a key with the
-largest modulus of each ring, for a uniform ternary secret and errors of standard deviation 3.19. It fails when an
+largest modulus of a ring, for a uniform ternary secret and errors of standard deviation 3.19. It fails when an
 attack costs less than the requested security, and then says which modulus would reach it.
 """
 
 import argparse
 import re
 import sys
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from math import log2
 from pathlib import Path
 
 SOURCE = Path(__file__).parents[1] / "crates/core/src/security.rs"
 LEVELS = (128, 192, 256)
+#: functions of the estimator
+ATTACKS = ("primal_usvp", "primal_bdd", "primal_hybrid", "dual_hybrid")
 
 
 def limits(text):
@@ -24,54 +26,43 @@ def limits(text):
     return {int(row[0]): tuple(map(int, row[1:])) for row in rows}
 
 
-def attacks(log_n, modulus_bits):
-    """``{attack: log2 of its cost}``."""
+def attack(job):
+    """``(name, log2 of the cost)`` of one attack."""
+    name, log_n, modulus_bits = job
     from estimator import LWE, ND
 
     problem = LWE.Parameters(n=2**log_n, q=2**modulus_bits, Xs=ND.UniformMod(3), Xe=ND.DiscreteGaussian(3.19))
-    found = {
-        "usvp": LWE.primal_usvp(problem),
-        "bdd": LWE.primal_bdd(problem),
-        "hybrid": LWE.primal_hybrid(problem),
-        "dual": LWE.dual_hybrid(problem),
-    }
-    return {name: float(log2(cost["rop"])) for name, cost in found.items()}
+    return name, float(log2(getattr(LWE, name)(problem)["rop"]))
 
 
-def check(job):
-    log_n, limit, bits = job
-    costs = attacks(log_n, limit)
-    enough = limit
-    if min(costs.values()) < bits:
-        low, high = int(limit * 0.9), limit  # low is secure, high is not
-        while high - low > 1:
-            middle = (low + high) // 2
-            low, high = (middle, high) if min(attacks(log_n, middle).values()) >= bits else (low, middle)
-        enough = low
-    return log_n, limit, costs, enough
+def largest_modulus(name, log_n, limit, bits):
+    """Bits of the largest modulus with which an attack costs enough, below ``limit``, which is too large."""
+    low, high = int(limit * 0.8), limit
+    while high - low > 1:
+        middle = (low + high) // 2
+        low, high = (middle, high) if attack((name, log_n, middle))[1] >= bits else (low, middle)
+    return low
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--estimator", type=Path, required=True, help="folder of the lattice estimator")
     parser.add_argument("--bits", type=int, choices=LEVELS, default=128)
+    parser.add_argument("--ring", type=int, required=True, help="log2 of the number of coefficients")
     args = parser.parse_args()
     sys.path.insert(0, str(args.estimator.resolve()))
-    table = limits(SOURCE.read_text())
-    if not table:
-        sys.exit(f"no limits in {SOURCE}")
-    jobs = [(log_n, row[LEVELS.index(args.bits)], args.bits) for log_n, row in table.items()]
-    weak = 0
+    limit = limits(SOURCE.read_text())[args.ring][LEVELS.index(args.bits)]
+    print(f"n=2^{args.ring}, modulus of {limit} bits", flush=True)
+    weak = []
     with ProcessPoolExecutor() as pool:
-        for log_n, limit, costs, enough in pool.map(check, jobs):
-            weakest = min(costs, key=costs.get)
-            text = " ".join(f"{name}={cost:.1f}" for name, cost in costs.items())
-            print(f"n=2^{log_n} modulus={limit} bits: {costs[weakest]:.1f} ({text})", flush=True)
-            if enough < limit:
-                weak += 1
-                print(f"  below {args.bits} bits; a modulus of {enough} bits reaches them", flush=True)
+        for done in as_completed([pool.submit(attack, (name, args.ring, limit)) for name in ATTACKS]):
+            name, cost = done.result()
+            print(f"  {name}: 2^{cost:.1f}", flush=True)
+            if cost < args.bits:
+                weak.append(name)
     if weak:
-        sys.exit(f"{weak} of {len(jobs)} limits are too large")
+        enough = min(largest_modulus(name, args.ring, limit, args.bits) for name in weak)
+        sys.exit(f"below {args.bits} bits: a modulus of {enough} bits reaches them")
 
 
 if __name__ == "__main__":

@@ -14,15 +14,20 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   estimate:
-    name: ${{ matrix.bits }} bits
+    name: ${{ matrix.bits }} bits, 2^${{ matrix.ring }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
         bits: [128, 192, 256]
+        ring: [11, 12, 13, 14, 15, 16, 17]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/checkout@v7
@@ -33,4 +38,5 @@ jobs:
           ref: ${{ github.event_name == 'schedule' && 'main' || '6876cd014402e136663b93143283fae37c455ff7' }}
       - run: >
           docker run --rm -v "$PWD:/work:ro" -w /work -e PYTHONDONTWRITEBYTECODE=1 sagemath/sagemath:10.10
-          sage -python ci/security.py --estimator lattice-estimator --bits ${{ matrix.bits }}
+          sage -python ci/security.py --estimator lattice-estimator --ring ${{ matrix.ring }}
+          --bits ${{ matrix.bits }}

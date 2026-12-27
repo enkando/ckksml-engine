@@ -3,8 +3,8 @@
     sage -python ci/security.py --estimator lattice-estimator --bits 128
 
 It reads the limits from ``crates/core/src/security.rs`` and estimates the cost of the known attacks on a key with the
-largest modulus of each ring, for a uniform ternary secret and errors of standard deviation 3.19. It fails when an attack
-costs less than the requested security, and then says which modulus would reach it.
+largest modulus of each ring, for a uniform ternary secret and errors of standard deviation 3.19. It fails when an
+attack costs less than the requested security, and then says which modulus would reach it.
 """
 
 import argparse

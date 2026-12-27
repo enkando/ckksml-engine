@@ -6,7 +6,7 @@ import subprocess
 import numpy as np
 import pytest
 
-from ckksml_engine import LinearClient, LinearPlan
+from ckksml_engine import LinearClient, LinearPlan, ckks
 
 PROGRAM = os.environ.get("CKKSML_ENGINE_LATTIGO")
 pytestmark = pytest.mark.skipif(not PROGRAM, reason="CKKSML_ENGINE_LATTIGO does not name the program")
@@ -42,3 +42,44 @@ def test_ciphertexts_mean_the_same_to_lattigo(tmp_path, samples, features, outpu
     run("encrypt", key, request, samples=x)
     answer = LinearClient.from_bytes(key.read_bytes()).decrypt(server.run(request.read_bytes()))
     np.testing.assert_allclose(answer, scores, rtol=0, atol=plan.error)
+
+
+# one and two base primes, one and several special primes, scales up to the largest
+@pytest.mark.parametrize(
+    ("n", "depth", "scale", "base"), [(1 << 13, 1, 40, 50), (1 << 14, 4, 45, 60), (1 << 15, 7, 50, 70)]
+)
+def test_encrypted_vectors_mean_the_same_to_lattigo(tmp_path, n, depth, scale, base):
+    rng = np.random.default_rng(n)
+    _, special, special_bits = ckks.choose([n], depth, scale, base, 128)
+    shape = (n, depth, scale, base, special, special_bits)
+    context = ckks.Context(*shape, security=128)
+    secret = context.secret_key()
+    keys = context.evaluation_keys(secret, [1, 5])
+    x, y = rng.uniform(-0.5, 0.5, (2, context.slots))
+    key, file = tmp_path / "secret", tmp_path / "ciphertext"
+    key.write_bytes(secret.to_bytes())
+    where = (",".join(map(str, shape)), key, file)
+    atol = 2.0 ** (18 - scale)
+
+    def read(ciphertext):
+        file.write_bytes(ciphertext.to_bytes())
+        return run("slots", *where).ravel()
+
+    # what the engine encrypts and computes, read by Lattigo
+    a = context.encrypt(secret, x)
+    np.testing.assert_allclose(read(a), x, rtol=0, atol=atol)
+    np.testing.assert_allclose(read(context.rotate(keys, a, 5)), np.roll(x, -5), rtol=0, atol=atol)
+
+    # what Lattigo encrypts, read and computed on by the engine
+    run("vector", *where, samples=y[:, None])
+    b = context.load_ciphertext(file.read_bytes())
+    np.testing.assert_allclose(context.decrypt(secret, b), y, rtol=0, atol=atol)
+    vector = context.encode(x, depth)
+    total = context.sum(keys, [(a, b), (b, b)], [a, b], [0.5, vector], depth)
+    expected = x * y + y * y + 0.5 * x + x * y
+    np.testing.assert_allclose(read(total), expected, rtol=0, atol=atol)
+    for _ in range(depth - 1):
+        total, expected = context.sum_of_products(keys, [(total, total)]), expected * expected
+        total, expected = context.rotate(keys, total, 1), np.roll(expected, -1)
+    assert total.level == 0
+    np.testing.assert_allclose(read(total), expected, rtol=0, atol=8 * atol)

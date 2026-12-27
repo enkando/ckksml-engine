@@ -94,14 +94,21 @@ security level that they must reach, and parameters below it are refused.
 
 Every implementation must agree on these choices:
 
-- The primes are the largest ones of 50 bits that are 1 modulo `2n`.
+- The primes are 1 modulo `2n`. Those of linear models are the largest ones of 50 bits.
 - Transformed polynomials hold the evaluations at `psi^(2 bitrev(i) + 1)`, where `psi` is the first
   `g^((q - 1) / 2n)` of order `2n` for `g = 2, 3, ...`.
 - Random values come from ChaCha20 with a 64-bit counter and a 64-bit stream number, read as little-endian 64-bit words.
-  A uniform residue is the low 50 bits of a word, skipped when it is not below the prime. The coefficients of the secret
-  key are `floor(3 w / 2^64) - 1` for the words `w` of stream 0 of its seed.
+  A uniform residue is the low bits of a word, as many as the prime has, skipped when it is not below the prime. The
+  coefficients of the secret key are `floor(3 w / 2^64) - 1` for the words `w` of stream 0 of its seed.
 - The polynomial of feature `f` in group `g` modulo prime number `p` comes from stream
   `(g * features + f) * primes + p` of the seed of the request.
+- The primes of the other models are chosen in this order, each one different from those before: the special primes, the
+  largest of their size; the prime of level 0, or two that share its bits, the larger half first; and the primes from
+  the last level to the first, each the nearest to the scale of its level, the one above first when `(scale - 1) / 2n`
+  rounded is as near. The scale of the last level is the requested one, or `63/64` of it when it has 50 bits.
+- An encrypted vector holds its level, whether its random polynomial is given by a seed, and its polynomials,
+  transformed. The random polynomial modulo prime number `p` comes from stream `p` of that seed. Slot `j` is the value
+  of the message at `exp(i pi 5^j / n)`.
 
 ## Keys shared by several parties
 
@@ -135,8 +142,11 @@ The parties and the server must follow the protocol, and the server must not col
 ## Correctness
 
 - Every transform and sampler is compared with a direct, slow computation.
-- A second client, written with Lattigo from the byte format (`interop/lattigo`), decrypts the requests and responses
-  of the engine, and the engine evaluates and decrypts what that client encrypts.
+- A second client, written with Lattigo from the byte format (`interop/lattigo`), decrypts what the engine encrypts and
+  computes, for linear models and for the operations of the others, and the engine computes on what that client
+  encrypts.
+- The lattice estimator gives the cost of the known attacks on the largest modulus of every ring, in each change of the
+  limits and once a month with its newest version (`ci/security.py`).
 - Each model must give the same predictions as its simulation in ckksml.
 - Vector implementations must give the same bits as the portable one.
 
@@ -155,8 +165,7 @@ Experimental, with no external review.
 | Programs recorded first and run as a whole | implemented |
 | Python package | implemented |
 | Use from ckksml, for every model without bootstrapping | implemented |
-| Exchange of ciphertexts with Lattigo, for linear models | implemented |
-| Exchange of ciphertexts with Lattigo, for the other models | planned |
+| Exchange of ciphertexts with Lattigo | implemented |
 | Instructions for distances, comparisons, conditions and activations | planned |
 | Bootstrapping | planned |
 | Keys shared by several data owners | implemented |

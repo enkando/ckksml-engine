@@ -1,9 +1,16 @@
-// Command lattigo is a second client of the linear models of ckksml-engine, written from the byte format and computed
-// with Lattigo. The tests use it to check that ciphertexts mean the same to an independent implementation.
+// Command lattigo is a second client of ckksml-engine, written from the byte format and computed with Lattigo. The
+// tests use it to check that ciphertexts mean the same to an independent implementation.
+//
+// Linear models:
 //
 //	lattigo inputs CLIENT REQUEST     decrypts a request and prints the samples
 //	lattigo encrypt CLIENT REQUEST    encrypts the samples of the standard input into a request
 //	lattigo scores CLIENT RESPONSE    decrypts a response and prints the scores
+//
+// The other models, whose ciphertexts are encrypted vectors. SHAPE is the six numbers of the parameters, with commas:
+//
+//	lattigo slots SHAPE SECRET CIPHERTEXT     decrypts a ciphertext and prints its slots
+//	lattigo vector SHAPE SECRET CIPHERTEXT    encrypts the vector of the standard input
 package main
 
 import (
@@ -126,18 +133,24 @@ func readClient(path string) *client {
 	}))
 	c.ring = c.params.RingQ()
 
-	c.key = rlwe.NewSecretKey(c.params)
+	c.key = secretKey(c.params, seed)
+	c.order = evaluationOrder(c.ring)
+	return c
+}
+
+// secretKey expands the seed of a key.
+func secretKey(params rlwe.Parameters, seed []byte) *rlwe.SecretKey {
+	key, r := rlwe.NewSecretKey(params), params.RingQ()
 	random := stream(seed, 0)
-	for i := range c.n {
+	for i := range params.N() {
 		high, _ := bits.Mul64(random(), 3)
-		for p, q := range moduli {
-			c.key.Value.Q.Coeffs[p][i] = (high + q - 1) % q
+		for p, q := range r.ModuliChain() {
+			key.Value.Q.Coeffs[p][i] = (high + q - 1) % q
 		}
 	}
-	c.ring.NTT(c.key.Value.Q, c.key.Value.Q)
-	c.ring.MForm(c.key.Value.Q, c.key.Value.Q)
-	c.order = c.evaluationOrder(moduli)
-	return c
+	r.NTT(key.Value.Q, key.Value.Q)
+	r.MForm(key.Value.Q, key.Value.Q)
+	return key
 }
 
 // largestPrimes gives the largest primes of 50 bits that are 1 modulo step.
@@ -153,15 +166,15 @@ func largestPrimes(count int, step uint64) []uint64 {
 
 // evaluationOrder matches the evaluation points of both transforms. The engine evaluates at psi^(2 bitrev(i) + 1), with
 // psi the first element g^((q-1)/2n) of order 2n for g = 2, 3, ...; Lattigo shows its points by transforming X.
-func (c *client) evaluationOrder(moduli []uint64) [][]int {
-	x := c.ring.NewPoly()
+func evaluationOrder(r *ring.Ring) [][]int {
+	x, n, moduli := r.NewPoly(), r.N(), r.ModuliChain()
 	for p := range moduli {
 		x.Coeffs[p][1] = 1
 	}
-	c.ring.NTT(x, x)
+	r.NTT(x, x)
 	out := make([][]int, len(moduli))
 	for p, q := range moduli {
-		position := make(map[uint64]int, c.n)
+		position := make(map[uint64]int, n)
 		for i, point := range x.Coeffs[p] {
 			position[point%q] = i
 		}
@@ -171,12 +184,12 @@ func (c *client) evaluationOrder(moduli []uint64) [][]int {
 		}
 		var psi uint64
 		for g := uint64(2); ; g++ {
-			if psi = pow(g, (q-1)/uint64(2*c.n)); pow(psi, uint64(c.n)) == q-1 {
+			if psi = pow(g, (q-1)/uint64(2*n)); pow(psi, uint64(n)) == q-1 {
 				break
 			}
 		}
-		logN := bits.Len(uint(c.n)) - 1
-		out[p] = make([]int, c.n)
+		logN := bits.Len(uint(n)) - 1
+		out[p] = make([]int, n)
 		for i := range out[p] {
 			reversed := bits.Reverse64(uint64(i)) >> (64 - logN)
 			found, ok := position[pow(psi, 2*reversed+1)]
@@ -206,15 +219,20 @@ func (c *client) mask(seed []byte, group, feature int) ring.Poly {
 	out := c.ring.NewPoly()
 	primes := len(c.order)
 	for p, q := range c.ring.ModuliChain() {
-		random := stream(seed, uint64((group*c.features+feature)*primes+p))
-		for i := 0; i < c.n; {
-			if v := random() & (1<<residueBits - 1); v < q {
-				out.Coeffs[p][c.order[p][i]] = v
-				i++
-			}
-		}
+		uniform(stream(seed, uint64((group*c.features+feature)*primes+p)), q, out.Coeffs[p], c.order[p])
 	}
 	return out
+}
+
+// uniform fills a transformed polynomial modulo q, in the order of Lattigo.
+func uniform(random func() uint64, q uint64, out []uint64, order []int) {
+	mask := uint64(1)<<bits.Len64(q) - 1
+	for i := 0; i < len(out); {
+		if v := random() & mask; v < q {
+			out[order[i]] = v
+			i++
+		}
+	}
 }
 
 // polynomial is one ciphertext: which value each of its coefficients holds.
@@ -413,8 +431,20 @@ func must[T any](x T, err error) T {
 
 func main() {
 	log.SetFlags(0)
+	if len(os.Args) == 5 {
+		c := readVectors(os.Args[2], os.Args[3])
+		switch os.Args[1] {
+		case "slots":
+			show(c.slots(os.Args[4]), 1)
+		case "vector":
+			c.encrypt(os.Args[4], readSamples(os.Stdin))
+		default:
+			log.Fatalf("unknown command %q", os.Args[1])
+		}
+		return
+	}
 	if len(os.Args) != 4 {
-		log.Fatal("usage: lattigo inputs|encrypt|scores CLIENT FILE")
+		log.Fatal("usage: lattigo inputs|encrypt|scores CLIENT FILE, or lattigo slots|vector SHAPE SECRET FILE")
 	}
 	c := readClient(os.Args[2])
 	switch os.Args[1] {

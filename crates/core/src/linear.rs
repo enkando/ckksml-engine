@@ -12,8 +12,8 @@
 //!
 //! No evaluation key is involved. There are two layouts:
 //!
-//! * [`Layout::Samples`]: consecutive coefficients hold the features of one sample. One polynomial `a` serves the whole
-//!   request, which makes it the choice for few samples.
+//! * [`Layout::Samples`]: consecutive coefficients hold the features of one sample. A polynomial `a` serves as many
+//!   samples as fit in it, which makes it the choice for few samples.
 //! * [`Layout::Features`]: each polynomial holds one feature of up to `n` samples. The response is smaller for many
 //!   samples, because all of them share one polynomial for each output.
 //!
@@ -386,9 +386,17 @@ fn new_id() -> Id {
     id
 }
 
-/// The layout for a request, and how many samples share one polynomial for each output.
-fn layout(n: usize, features: usize, samples: usize) -> (Layout, usize) {
-    if samples.saturating_mul(features) <= n { (Layout::Samples, samples) } else { (Layout::Features, n) }
+/// The layout for a request, and how many samples share one polynomial for each output. The client and the server find
+/// the same one, since it only depends on public sizes.
+fn layout(n: usize, features: usize, outputs: usize, samples: usize) -> (Layout, usize) {
+    let each = n / features;
+    if each == 0 {
+        return (Layout::Features, n);
+    }
+    // polynomials to expand and to transform: one for each group and each of its outputs, or one for each feature
+    let groups = samples.div_ceil(each);
+    let fewer = groups.saturating_mul(2 + 2 * outputs) <= features;
+    if groups <= 1 || fewer { (Layout::Samples, each) } else { (Layout::Features, n) }
 }
 
 /// Number of the random stream of the polynomial of one feature (0 in [`Layout::Samples`]) in one group of samples.
@@ -435,7 +443,7 @@ impl Client {
                 *out = round(u * self.spec.input_scale) as i64 + errors.gaussian();
             }
         }
-        let (kind, group_size) = layout(n, features, samples.len());
+        let (kind, group_size) = layout(n, features, self.spec.outputs, samples.len());
         let primes = self.spec.ring.tables().len();
         let mut values = Vec::with_capacity(primes);
         for (p, table) in self.spec.ring.tables().iter().enumerate() {
@@ -464,7 +472,7 @@ impl Client {
     pub fn decrypt(&self, response: &Response) -> Result<Vec<f64>, Error> {
         let (n, features) = (self.spec.ring.size(), self.spec.lower.len());
         same_model(self.spec.id, response.id)?;
-        let (kind, group_size) = layout(n, features, response.samples);
+        let (kind, group_size) = layout(n, features, self.spec.outputs, response.samples);
         let groups = response.samples.div_ceil(group_size.max(1));
         let size =
             |count: usize| count.checked_mul(self.spec.outputs).ok_or(Error::Invalid("the response is too large"));
@@ -480,7 +488,7 @@ impl Client {
                 self.key.multiply(&self.spec.ring, p, &mut a);
                 let first = group * group_size;
                 for s in first..response.samples.min(first + group_size) {
-                    let position = if kind == Layout::Samples { s * features } else { s - first };
+                    let position = if kind == Layout::Samples { (s - first) * features } else { s - first };
                     let x = &mut out[s * self.spec.outputs + output];
                     *x = m.add(*x, a[position]);
                 }
@@ -574,7 +582,7 @@ impl Server {
         same_model(self.spec.id, request.id)?;
         let expected = samples.checked_mul(features).ok_or(Error::Invalid("the request is too large"))?;
         check(&self.spec.ring, &[(&request.values, expected)], samples)?;
-        let (kind, group_size) = layout(n, features, samples);
+        let (kind, group_size) = layout(n, features, self.spec.outputs, samples);
         let groups = samples.div_ceil(group_size);
         let primes = self.spec.ring.tables().len();
         let mut response = Response { id: self.spec.id, samples, masks: Vec::new(), values: Vec::new() };
@@ -589,10 +597,17 @@ impl Server {
             let mut a = vec![0; n];
             response.masks.push(match kind {
                 Layout::Samples => {
-                    request.seed.sampler(stream(0, features, 0, primes, p)).uniform(m, &mut a);
-                    let polynomials = self.polynomials()[p].chunks_exact(n);
-                    let product = |(&x, &y)| wide.reduce(u128::from(x) * u128::from(y));
-                    polynomials.flat_map(|c| c.iter().zip(&a).map(product)).collect()
+                    let outputs = self.intercepts[p].len();
+                    let mut out = vec![0; outputs * groups * n];
+                    for g in 0..groups {
+                        request.seed.sampler(stream(g, features, 0, primes, p)).uniform(m, &mut a);
+                        for (k, c) in self.polynomials()[p].chunks_exact(n).enumerate() {
+                            let mask = &mut out[(k * groups + g) * n..][..n];
+                            let values = c.iter().zip(&a).map(|(&x, &y)| wide.reduce(u128::from(x) * u128::from(y)));
+                            mask.iter_mut().zip(values).for_each(|(out, x)| *out = x);
+                        }
+                    }
+                    out
                 }
                 Layout::Features => {
                     let outputs = self.intercepts[p].len();
@@ -685,9 +700,17 @@ mod tests {
 
     #[test]
     fn encrypted_scores_match_the_model() {
-        for (features, outputs, samples) in
-            [(1, 1, 1), (30, 1, 1), (30, 1, 40), (30, 3, 500), (7, 2, 2048), (5, 2, 4100), (3000, 1, 2), (5000, 1, 3)]
-        {
+        for (features, outputs, samples) in [
+            (1, 1, 1),
+            (30, 1, 1),
+            (30, 1, 40),
+            (30, 3, 500),
+            (7, 2, 2048),
+            (5, 2, 4100),
+            (3000, 1, 2),
+            (5000, 1, 3),
+            (100, 2, 500),
+        ] {
             let model = Model::new(features, outputs);
             for precision in [0.05, 1e-6] {
                 let plan = model.plan(precision).unwrap();
@@ -696,6 +719,42 @@ mod tests {
                 assert!(difference <= plan.error(), "{features} {outputs} {samples}: {difference} > {}", plan.error());
             }
         }
+    }
+
+    #[test]
+    fn requests_of_medium_size_send_several_groups_of_samples() {
+        let (n, features) = (1 << 12, 30);
+        assert_eq!(layout(n, features, 1, 1), (Layout::Samples, 136));
+        assert_eq!(layout(n, features, 1, 7 * 136), (Layout::Samples, 136));
+        assert_eq!(layout(n, features, 1, 7 * 136 + 1), (Layout::Features, n));
+        assert_eq!(layout(n, features, 20, 137), (Layout::Features, n));
+        assert_eq!(layout(n, n + 1, 1, 1), (Layout::Features, n));
+        let model = Model::new(features, 2);
+        let plan = model.plan(1e-6).unwrap();
+        for samples in [135, 136, 137, 272, 273, 680, 681, 700] {
+            assert!(model.difference(&plan, &model.samples(samples)) <= plan.error(), "{samples}");
+        }
+    }
+
+    #[test]
+    fn no_polynomial_is_used_twice() {
+        // with the same key, two messages under one polynomial would reveal their difference
+        let (features, primes) = (30, 2);
+        let mut seen = std::collections::HashSet::new();
+        for (g, f, p) in (0..9).flat_map(|g| (0..features).flat_map(move |f| (0..primes).map(move |p| (g, f, p)))) {
+            assert!(seen.insert(stream(g, features, f, primes, p)));
+        }
+        // equal samples in different groups have unrelated ciphertexts
+        let model = Model::new(features, 1);
+        let request = model.plan(1e-6).unwrap().client().encrypt(&vec![model.lower.clone(); 137]).unwrap();
+        let (first, second) = (&request.values[0][..features], &request.values[0][136 * features..]);
+        let q = plan_modulus(&model);
+        let near = |x: u64, y: u64| x.abs_diff(y).min(q - x.abs_diff(y)) < 1 << 20;
+        assert!(first.iter().zip(second).filter(|&(&x, &y)| near(x, y)).count() == 0);
+    }
+
+    fn plan_modulus(model: &Model) -> u64 {
+        model.plan(1e-6).unwrap().spec.ring.tables()[0].modulus().value()
     }
 
     #[test]

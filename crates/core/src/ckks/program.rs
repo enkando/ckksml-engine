@@ -10,7 +10,10 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::cipher::{Ciphertext, Error, Plain, Weight};
+use rayon::prelude::*;
+
+use super::cipher::{Ciphertext, Error, Weight};
+use super::constant::Constant;
 use super::context::Context;
 use super::keys::EvaluationKeys;
 
@@ -23,7 +26,7 @@ const MOST: usize = 32;
 pub enum Factor {
     /// The same weight for every slot.
     Number(f64),
-    /// The number of an encoded vector of the program.
+    /// The number of a public vector of the program.
     Vector(usize),
 }
 
@@ -59,13 +62,13 @@ impl Step {
     }
 }
 
-/// A recorded computation. Values and encoded vectors are numbered in the order in which they were added.
+/// A recorded computation. Values and public vectors are numbered in the order in which they were added.
 #[derive(Clone, Debug, Default)]
 pub struct Program {
     steps: Vec<Step>,
     levels: Vec<usize>,
     inputs: usize,
-    /// The levels of the encoded vectors.
+    /// The levels of the public vectors.
     plains: Vec<usize>,
 }
 
@@ -102,7 +105,7 @@ impl Program {
         self.push(Step::Input(self.inputs - 1), level)
     }
 
-    /// The next encoded vector given to `Context::run`.
+    /// The next public vector given to `Context::run`.
     pub fn plain(&mut self, level: usize) -> usize {
         self.plains.push(level);
         self.plains.len() - 1
@@ -206,7 +209,7 @@ struct Run<'a> {
     keys: &'a EvaluationKeys,
     program: &'a Program,
     inputs: &'a [&'a Ciphertext],
-    plains: &'a [&'a Plain],
+    constants: &'a [&'a Constant],
     stop: &'a AtomicBool,
     /// For each value, the operations that read it.
     followers: Vec<Vec<usize>>,
@@ -280,19 +283,28 @@ impl<'a> Run<'a> {
                     &operands.iter().find(|(o, _)| *o == v).expect("each operand is there").1
                 };
                 let products: Vec<_> = products.iter().map(|&(x, y)| (at(x), at(y))).collect();
-                let weight = |w| match w {
-                    Factor::Number(w) => Weight::Number(w),
-                    Factor::Vector(p) => Weight::Vector(self.plains[p]),
+                let vector = |&(_, w): &(usize, Factor)| match w {
+                    Factor::Number(_) => None,
+                    Factor::Vector(p) => Some(self.constants[p].for_operation(c)),
                 };
-                let terms: Vec<_> = terms.iter().map(|&(x, w)| (at(x), weight(w))).collect();
-                c.sum(self.keys, &products, &terms, *level)
+                let vectors: Vec<_> = terms.par_iter().map(vector).collect();
+                let mut weighted = Vec::with_capacity(terms.len());
+                for (&(x, w), vector) in terms.iter().zip(&vectors) {
+                    let weight = match (w, vector) {
+                        (_, Some(vector)) => Weight::Vector(vector),
+                        (Factor::Number(w), _) => Weight::Number(w),
+                        (Factor::Vector(_), None) => unreachable!("it was just encoded"),
+                    };
+                    weighted.push((at(x), weight));
+                }
+                c.sum(self.keys, &products, &weighted, *level)
             }
             Step::Add(..) => c.add(x(0), x(1)),
             Step::Sub(..) => c.sub(x(0), x(1)),
             Step::Neg(_) => Ok(c.neg(x(0))),
             Step::AddNumber(_, value) => c.add_number(x(0), *value),
-            Step::AddPlain(_, p) => c.add_plain(x(0), self.plains[*p]),
-            Step::SubPlain(_, p) => c.sub_plain(x(0), self.plains[*p]),
+            Step::AddPlain(_, p) => c.add_plain(x(0), &self.constants[*p].for_operation(c)),
+            Step::SubPlain(_, p) => c.sub_plain(x(0), &self.constants[*p].for_operation(c)),
             Step::Rotate(_, k) => c.rotate(self.keys, x(0), *k),
         }
     }
@@ -306,13 +318,13 @@ impl Context {
         program: &Program,
         keys: &EvaluationKeys,
         inputs: &[&Ciphertext],
-        plains: &[&Plain],
+        constants: &[&Constant],
         outputs: &[usize],
         stop: &AtomicBool,
     ) -> Result<Vec<Ciphertext>, Error> {
         let levels = program.steps.iter().zip(&program.levels).filter(|(s, _)| matches!(s, Step::Input(_)));
         let inputs_fit = inputs.len() == program.inputs && inputs.iter().zip(levels).all(|(x, (_, &l))| x.level() == l);
-        if !inputs_fit || !plains.iter().map(|p| p.level()).eq(program.plains.iter().copied()) {
+        if !inputs_fit || !constants.iter().map(|p| p.level()).eq(program.plains.iter().copied()) {
             return Err(Error::OtherLevel);
         }
         let count = program.len();
@@ -338,7 +350,7 @@ impl Context {
         let state = State { ready, missing, readers, values: vec![None; count], running: 0, error: None };
         let most = rayon::current_num_threads().min(MOST);
         let state = Mutex::new(state);
-        let run = Run { context: self, keys, program, inputs, plains, stop, followers, most, state };
+        let run = Run { context: self, keys, program, inputs, constants, stop, followers, most, state };
         rayon::scope(|scope| run.start(scope, &mut run.state()));
         let state = run.state();
         match state.error {
@@ -370,6 +382,7 @@ mod tests {
     fn a_program_gives_the_same_bits_as_its_operations_one_by_one() {
         let (c, keys, x) = setup();
         let p = c.encode(&[0.5, -1.0, 2.0], 4);
+        let constant = Constant::new(vec![0.5, -1.0, 2.0], 4);
         let mut program = Program::new();
         let [a, b, d] = [0, 1, 2].map(|_| program.input(5));
         let w = program.plain(4);
@@ -406,7 +419,7 @@ mod tests {
         let inputs: Vec<&Ciphertext> = x.iter().collect();
         for threads in [1, 2, 7, 40] {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("threads");
-            let run = || c.run(&program, &keys, &inputs, &[&p], &[last, out, b], &AtomicBool::new(false));
+            let run = || c.run(&program, &keys, &inputs, &[&constant], &[last, out, b], &AtomicBool::new(false));
             assert_eq!(bytes(&pool.install(run).expect("possible")), expected, "{threads} threads");
         }
     }
@@ -423,7 +436,7 @@ mod tests {
         assert_eq!(program.add_plain(a, w), Err(Error::OtherLevel));
         let turned = program.rotate(a, 3);
         let after = program.neg(turned);
-        let (p, go) = (c.encode(&[1.0], 2), AtomicBool::new(false));
+        let (p, go) = (Constant::new(vec![1.0], 2), AtomicBool::new(false));
         let run = |x: &[&Ciphertext], stop: &AtomicBool| c.run(&program, &keys, x, &[&p], &[after], stop).err();
         assert_eq!(run(&[&x[0]], &go), Some(Error::NoRotation(3)));
         assert_eq!(run(&[&x[0]], &AtomicBool::new(true)), Some(Error::Stopped));

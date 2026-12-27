@@ -33,10 +33,19 @@ impl Ciphertext {
 }
 
 /// An encoded vector that is not secret.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Plain {
-    pub(super) rows: Rows,
-    level: usize,
+    pub(super) form: Form,
+    pub(super) level: usize,
+}
+
+/// What an encoded vector holds.
+#[derive(Clone)]
+pub(super) enum Form {
+    /// The transformed polynomial, ready to be used many times.
+    Rows(Rows),
+    /// Its coefficients, which take much less memory. Each operation transforms the row that it needs, when it needs it.
+    Coefficients(Integers),
 }
 
 impl Plain {
@@ -45,9 +54,18 @@ impl Plain {
         self.level
     }
 
-    /// Bytes of memory.
-    pub fn bytes(&self) -> usize {
-        8 * self.rows.len()
+    /// The rows, if they are transformed.
+    pub(super) fn rows(&self) -> Option<&[u64]> {
+        match &self.form {
+            Form::Rows(rows) => Some(rows),
+            Form::Coefficients(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Debug for Plain {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Plain(level {})", self.level)
     }
 }
 
@@ -100,6 +118,22 @@ fn integer(x: f64) -> Result<i128, Error> {
 /// Slots of the blocks in which sums of 128-bit products are accumulated.
 const BLOCK: usize = 512;
 
+/// Row `i` of the weight of each term, or `None` for a number. `transformed` are the rows that
+/// [`Context::transformed_rows`] gives for the vectors that hold coefficients.
+pub(super) fn vector_rows<'a>(
+    terms: &[(&Ciphertext, Weight<'a>)],
+    transformed: &'a [u64],
+    i: usize,
+    n: usize,
+) -> Vec<Option<&'a [u64]>> {
+    let mut transformed = transformed.chunks_exact(n);
+    let row = |(_, w): &(&Ciphertext, Weight<'a>)| match w {
+        Weight::Number(_) => None,
+        Weight::Vector(p) => p.rows().map(|rows| &rows[i * n..(i + 1) * n]).or_else(|| transformed.next()),
+    };
+    terms.iter().map(row).collect()
+}
+
 impl Context {
     /// Encrypts at the top level. Missing slots are zero.
     pub fn encrypt(&self, secret: &Secret, slots: &[f64]) -> Ciphertext {
@@ -134,7 +168,32 @@ impl Context {
 
     /// Encodes a public vector for the operations at `level`.
     pub fn encode(&self, slots: &[f64], level: usize) -> Plain {
-        Plain { rows: self.transform_slots(slots, self.scale(level), self.count(level)), level }
+        Plain { form: Form::Rows(self.transform_slots(slots, self.scale(level), self.count(level))), level }
+    }
+
+    /// [`Context::encode`] for a vector that is used once: each operation transforms it, one row at a time.
+    pub(super) fn encode_coefficients(&self, slots: &[f64], level: usize) -> Plain {
+        Plain { form: Form::Coefficients(self.integers(slots, self.scale(level))), level }
+    }
+
+    /// Row `i` of the vectors of the terms that hold coefficients, one after the other.
+    pub(super) fn transformed_rows(&self, terms: &[(&Ciphertext, Weight)], i: usize) -> Rows {
+        let n = self.size();
+        let coefficients: Vec<_> = terms
+            .iter()
+            .filter_map(|(_, w)| match w {
+                Weight::Vector(Plain { form: Form::Coefficients(x), .. }) => Some(x),
+                _ => None,
+            })
+            .collect();
+        let mut out = Rows::unspecified(coefficients.len() * n);
+        if !coefficients.is_empty() {
+            let mut buffer = Rows::unspecified(n);
+            for (x, out) in coefficients.into_iter().zip(out.chunks_exact_mut(n)) {
+                self.transform_row((i, i), x, None, &mut buffer, out);
+            }
+        }
+        out
     }
 
     fn map(&self, x: &Ciphertext, f: impl Fn(usize, &mut [u64], &mut [u64]) + Sync + Send) -> Ciphertext {
@@ -232,7 +291,17 @@ impl Context {
         out.seed = None;
         self.for_rows(&mut out.c0, |i, row| {
             let m = self.tables()[i].modulus();
-            row.iter_mut().zip(&y.rows[i * n..]).for_each(|(a, &b)| *a = f(m, *a, b));
+            let transformed;
+            let y = match &y.form {
+                Form::Rows(rows) => &rows[i * n..],
+                Form::Coefficients(y) => {
+                    let mut rows = Rows::unspecified(n);
+                    self.transform_row((i, i), y, None, &mut Rows::unspecified(n), &mut rows);
+                    transformed = rows;
+                    &transformed[..]
+                }
+            };
+            row.iter_mut().zip(y).for_each(|(a, &b)| *a = f(m, *a, b));
         });
         Ok(out)
     }
@@ -273,19 +342,22 @@ impl Context {
         self.for_row_pairs(&mut c0, &mut c1, |i, r0, r1| {
             let (m, wide) = (self.tables()[i].modulus(), self.wide(i));
             let numbers: Vec<u64> = numbers.iter().map(|&w| m.from_integer(w)).collect();
+            let transformed = self.transformed_rows(terms, i);
+            let vectors = vector_rows(terms, &transformed, i, n);
             for (b, (r0, r1)) in r0.chunks_mut(BLOCK).zip(r1.chunks_mut(BLOCK)).enumerate() {
                 let at = i * n + b * BLOCK..i * n + b * BLOCK + r0.len();
                 let (mut s0, mut s1) = ([0_u128; BLOCK], [0_u128; BLOCK]);
-                for ((x, w), &number) in terms.iter().zip(&numbers) {
+                let within = b * BLOCK..b * BLOCK + r0.len();
+                for (((x, _), vector), &number) in terms.iter().zip(&vectors).zip(&numbers) {
                     let values = x.c0[at.clone()].iter().zip(&x.c1[at.clone()]);
                     let sums = s0.iter_mut().zip(&mut s1).zip(values);
-                    match w {
-                        Weight::Number(_) => sums.for_each(|((s0, s1), (&x0, &x1))| {
+                    match vector {
+                        None => sums.for_each(|((s0, s1), (&x0, &x1))| {
                             *s0 += u128::from(x0) * u128::from(number);
                             *s1 += u128::from(x1) * u128::from(number);
                         }),
-                        Weight::Vector(p) => {
-                            sums.zip(&p.rows[at.clone()]).for_each(|(((s0, s1), (&x0, &x1)), &w)| {
+                        Some(row) => {
+                            sums.zip(&row[within.clone()]).for_each(|(((s0, s1), (&x0, &x1)), &w)| {
                                 *s0 += u128::from(x0) * u128::from(w);
                                 *s1 += u128::from(x1) * u128::from(w);
                             });

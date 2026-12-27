@@ -108,9 +108,9 @@ struct EvaluationKeys(ckks::EvaluationKeys, ckks::Shape);
 #[pyclass(module = "ckksml_engine.ckks", frozen)]
 struct Ciphertext(ckks::Ciphertext, ckks::Shape);
 
-/// Encoded public vector.
+/// Public vector for the operations of one level. An operation encodes it when it needs it.
 #[pyclass(module = "ckksml_engine.ckks", frozen)]
-struct Plaintext(ckks::Plain, ckks::Shape);
+struct Plaintext(ckks::Constant, ckks::Shape);
 
 #[pymethods]
 impl Ciphertext {
@@ -127,7 +127,7 @@ impl Ciphertext {
 
 #[pymethods]
 impl Plaintext {
-    /// Bytes of memory.
+    /// Bytes of the values.
     #[getter]
     fn nbytes(&self) -> usize {
         self.0.bytes()
@@ -370,13 +370,13 @@ impl Context {
         Ok(PyArray1::from_vec(py, run(py, || self.0.decrypt(&secret.0, &x.0))))
     }
 
-    /// Encodes a public vector for the operations of one level.
-    fn encode(&self, py: Python, x: PyReadonlyArray1<f64>, level: usize) -> PyResult<Plaintext> {
+    /// A public vector for the operations of one level.
+    fn encode(&self, x: PyReadonlyArray1<f64>, level: usize) -> PyResult<Plaintext> {
         let x = slots(&self.0, &x)?;
         if level > self.0.top() {
             return Err(PyValueError::new_err("there is no such level"));
         }
-        Ok(Plaintext(run(py, || self.0.encode(&x, level)), self.0.chain().shape))
+        Ok(Plaintext(ckks::Constant::new(x.to_vec(), level), self.0.chain().shape))
     }
 
     fn add(&self, py: Python, x: &Ciphertext, y: &Ciphertext) -> PyResult<Ciphertext> {
@@ -402,13 +402,13 @@ impl Context {
     /// `x + y`, with `y` encoded at the level of `x`.
     fn add_plain(&self, py: Python, x: &Ciphertext, y: &Plaintext) -> PyResult<Ciphertext> {
         self.check([x.1, y.1])?;
-        self.compute(py, |c| c.add_plain(&x.0, &y.0))
+        self.compute(py, |c| c.add_plain(&x.0, &y.0.encode(c)))
     }
 
     /// `x - y`, with `y` encoded at the level of `x`.
     fn sub_plain(&self, py: Python, x: &Ciphertext, y: &Plaintext) -> PyResult<Ciphertext> {
         self.check([x.1, y.1])?;
-        self.compute(py, |c| c.sub_plain(&x.0, &y.0))
+        self.compute(py, |c| c.sub_plain(&x.0, &y.0.encode(c)))
     }
 
     /// `x` at a lower level.
@@ -430,7 +430,7 @@ impl Context {
             return Err(PyValueError::new_err("a sum needs one weight for each term"));
         }
         self.check(shapes(&[], &terms, &weights))?;
-        self.compute(py, |c| c.weighted_sum(&weighted(&terms, &weights), level))
+        self.compute(py, |c| c.weighted_sum(&weighted(&terms, &weights, &encoded(c, &weights)), level))
     }
 
     /// The sum of `x * y` over the pairs, with one relinearization and one rescaling.
@@ -469,7 +469,7 @@ impl Context {
         self.check(shapes(&pairs, &terms, &weights).into_iter().chain([keys.1]))?;
         self.compute(py, |c| {
             let pairs: Vec<_> = pairs.iter().map(|(x, y)| (&x.get().0, &y.get().0)).collect();
-            c.sum(&keys.0, &pairs, &weighted(&terms, &weights), level)
+            c.sum(&keys.0, &pairs, &weighted(&terms, &weights, &encoded(c, &weights)), level)
         })
     }
 
@@ -480,12 +480,26 @@ impl Context {
     }
 }
 
-fn weighted<'a>(terms: &'a [Py<Ciphertext>], weights: &'a [Weight]) -> Vec<(&'a ckks::Ciphertext, ckks::Weight<'a>)> {
-    let weight = |w: &'a Weight| match w {
-        Weight::Number(w) => ckks::Weight::Number(*w),
-        Weight::Vector(p) => ckks::Weight::Vector(&p.get().0),
+fn weighted<'a>(
+    terms: &'a [Py<Ciphertext>],
+    weights: &[Weight],
+    encoded: &'a [Option<ckks::Plain>],
+) -> Vec<(&'a ckks::Ciphertext, ckks::Weight<'a>)> {
+    let weight = |(w, encoded): (&Weight, &'a Option<ckks::Plain>)| match (w, encoded) {
+        (_, Some(vector)) => ckks::Weight::Vector(vector),
+        (Weight::Number(w), _) => ckks::Weight::Number(*w),
+        (Weight::Vector(_), None) => unreachable!("every vector is encoded"),
     };
-    terms.iter().zip(weights).map(|(x, w)| (&x.get().0, weight(w))).collect()
+    terms.iter().zip(weights.iter().zip(encoded)).map(|(x, w)| (&x.get().0, weight(w))).collect()
+}
+
+/// The encodings of the weights that are vectors.
+fn encoded(c: &ckks::Context, weights: &[Weight]) -> Vec<Option<ckks::Plain>> {
+    let encode = |w: &Weight| match w {
+        Weight::Number(_) => None,
+        Weight::Vector(p) => Some(p.get().0.encode(c)),
+    };
+    weights.iter().map(encode).collect()
 }
 
 /// Adds the submodule `ckks`.

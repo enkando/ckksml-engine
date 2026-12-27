@@ -38,7 +38,7 @@ enum Operand {
     Ciphertext(Py<Ciphertext>),
 }
 
-/// A weight of a sum: a number or an encoded vector.
+/// A weight of a sum: a number or a public vector.
 #[derive(FromPyObject)]
 enum Weight {
     Vector(Py<Plaintext>),

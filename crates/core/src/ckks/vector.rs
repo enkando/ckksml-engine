@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use rayon::prelude::*;
 
-use super::cipher::{Ciphertext, Weight};
+use super::cipher::{Ciphertext, Weight, vector_rows};
 use super::context::{Context, Divider};
 use super::convert::{Converter, Prepare, convert};
 use super::keys::SwitchKey;
@@ -77,7 +77,8 @@ impl Context {
     ) -> [Rows; 2] {
         let count = self.count(level);
         let sums = |i: usize, _: &mut [f64], s: [&mut [f64]; 2]| {
-            let rows = self.weighted_row(terms, numbers, i);
+            let transformed = self.transformed_rows(terms, i);
+            let rows = self.weighted_row(terms, numbers, i, &transformed);
             run(WeightedSum { q: self.vector(i).prime(), terms: &rows, s });
         };
         self.divide_sums(&self.rescale[level - 1], count - 1, count, sums, [None, None])
@@ -89,14 +90,18 @@ impl Context {
         terms: &[(&'a Ciphertext, Weight<'a>)],
         numbers: &[i128],
         i: usize,
+        transformed: &'a [u64],
     ) -> Vec<WeightedRow<'a>> {
-        let (at, m) = (i * self.size()..(i + 1) * self.size(), self.tables()[i].modulus());
-        let row = |(&(x, weight), &number): (&(&'a Ciphertext, Weight<'a>), &i128)| WeightedRow {
-            x: [Row::new(&x.c0, &at), Row::new(&x.c1, &at)],
-            number: m.from_integer(number),
-            vector: if let Weight::Vector(w) = weight { Some(Row::new(&w.rows, &at)) } else { None },
-        };
-        terms.iter().zip(numbers).map(row).collect()
+        let (n, m) = (self.size(), self.tables()[i].modulus());
+        let at = i * n..(i + 1) * n;
+        let vectors = vector_rows(terms, transformed, i, n);
+        let row =
+            |((&(x, _), &number), vector): ((&(&'a Ciphertext, Weight<'a>), &i128), Option<&'a [u64]>)| WeightedRow {
+                x: [Row::new(&x.c0, &at), Row::new(&x.c1, &at)],
+                number: m.from_integer(number),
+                vector: vector.map(|w| Row(w.as_chunks().0)),
+            };
+        terms.iter().zip(numbers).zip(vectors).map(row).collect()
     }
 
     /// The sums of `x0 y0`, `x0 y1 + x1 y0` and `x1 y1` over the products, with the terms of a weighted sum added to the
@@ -124,7 +129,8 @@ impl Context {
                 let (s0, s1) = buffer.split_at_mut(n);
                 s0.fill(0.0);
                 s1.fill(0.0);
-                let terms = self.weighted_row(terms, numbers, i);
+                let transformed = self.transformed_rows(terms, i);
+                let terms = self.weighted_row(terms, numbers, i, &transformed);
                 run(WeightedSum { q, terms: &terms, s: [&mut *s0, &mut *s1] });
                 run(TensorProducts { q, terms: &rows, start: [s0, s1], out: [d0, d1, d2] });
             },

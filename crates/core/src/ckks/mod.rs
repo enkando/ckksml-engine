@@ -3,6 +3,7 @@
 mod bytes;
 pub mod chain;
 mod cipher;
+mod constant;
 mod context;
 mod convert;
 mod embedding;
@@ -16,6 +17,7 @@ mod vector;
 
 pub use chain::{Chain, Shape};
 pub use cipher::{Ciphertext, Error, Plain, Weight};
+pub use constant::Constant;
 pub use context::Context;
 pub use keys::{EvaluationKeys, Secret, Step};
 pub use multiparty::{Coordinator, Party, ShareError, combine_shares};

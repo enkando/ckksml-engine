@@ -25,6 +25,7 @@ pub(crate) fn round(x: f64) -> f64 {
 
 /// The coefficients of a polynomial, in words: all the lowest ones, then those that count `2^32` times, and so on.
 /// The highest words are below `2^50` in absolute value, and the others below `2^32`.
+#[derive(Clone)]
 pub(super) struct Integers {
     n: usize,
     words: Zeroizing<Vec<f64>>,
@@ -90,35 +91,45 @@ impl Context {
         let n = self.size();
         out.par_chunks_exact_mut(n).enumerate().for_each_init(
             || Zeroizing::new(vec![0.0; n]),
-            |buffer, (row, out)| {
-                let i = table(row);
-                let (table, at) = (&self.tables()[i], i * n..(i + 1) * n);
-                let m = table.modulus();
-                let product = masks.map(|k| [&k.a[row * n..(row + 1) * n], &k.s[at.clone()]]);
-                let plain = masks.and_then(|k| k.plain.as_ref()).filter(|(rows, _)| rows.contains(&i));
-                let plain = plain.map(|(_, t)| (&t[at], self.special_product()[i]));
-                if let Some(vector) = table.vector() {
-                    run(Transform {
-                        table: vector,
-                        words: &x.words,
-                        powers: std::array::from_fn(|k| m.pow(2, 32 * k as u64)),
-                        x: buffer,
-                        product,
-                        plain: plain.map(|(t, factor)| (t, factor.w)),
-                        out,
-                    });
-                    return;
-                }
-                out.iter_mut().enumerate().for_each(|(j, r)| *r = self.wide(i).reduce_signed(x.get(j)));
-                table.forward(out);
-                if let Some([a, s]) = product {
-                    out.iter_mut().zip(a).zip(s).for_each(|((x, &a), &s)| *x = m.sub(*x, m.mul(a, s)));
-                }
-                if let Some((t, factor)) = plain {
-                    out.iter_mut().zip(t).for_each(|(x, &t)| *x = m.add(*x, m.mul_factor(t, factor)));
-                }
-            },
+            |buffer, (row, out)| self.transform_row((row, table(row)), x, masks, buffer, out),
         );
+    }
+
+    /// One row of [`Context::transform_for`], with its prime. The `buffer` has the size of a row.
+    pub(super) fn transform_row(
+        &self,
+        (row, i): (usize, usize),
+        x: &Integers,
+        masks: Option<&Masks>,
+        buffer: &mut [f64],
+        out: &mut [u64],
+    ) {
+        let n = self.size();
+        let (table, at) = (&self.tables()[i], i * n..(i + 1) * n);
+        let m = table.modulus();
+        let product = masks.map(|k| [&k.a[row * n..(row + 1) * n], &k.s[at.clone()]]);
+        let plain = masks.and_then(|k| k.plain.as_ref()).filter(|(rows, _)| rows.contains(&i));
+        let plain = plain.map(|(_, t)| (&t[at], self.special_product()[i]));
+        if let Some(vector) = table.vector() {
+            run(Transform {
+                table: vector,
+                words: &x.words,
+                powers: std::array::from_fn(|k| m.pow(2, 32 * k as u64)),
+                x: buffer,
+                product,
+                plain: plain.map(|(t, factor)| (t, factor.w)),
+                out,
+            });
+            return;
+        }
+        out.iter_mut().enumerate().for_each(|(j, r)| *r = self.wide(i).reduce_signed(x.get(j)));
+        table.forward(out);
+        if let Some([a, s]) = product {
+            out.iter_mut().zip(a).zip(s).for_each(|((x, &a), &s)| *x = m.sub(*x, m.mul(a, s)));
+        }
+        if let Some((t, factor)) = plain {
+            out.iter_mut().zip(t).for_each(|(x, &t)| *x = m.add(*x, m.mul_factor(t, factor)));
+        }
     }
 }
 

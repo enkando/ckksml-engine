@@ -1,18 +1,21 @@
 """Times one encrypted request to a nearest-neighbour classifier, the deepest model of ckksml, and its peak memory.
 
-    pip install "ckksml[all-backends]" . && python benchmarks/neighbours.py [ckksml-engine]
+    pip install "ckksml[all-backends]" . && python benchmarks/neighbours.py [--backend ckksml-engine] [--data iris]
 
-120 training samples of iris, 3 neighbours, 128-bit security. Other backends take from half an hour to hours, and up to
-29 GiB of memory. The peak includes the keys, and is read on Linux and macOS only.
+120 training samples, 3 neighbours, 128-bit security. The time grows with the training samples, the features and the
+groups of samples in the request, so compare backends on the same data and number of samples only. The peak includes the
+keys, and is read on Linux and macOS only.
 """
 
+import argparse
 import os
 import sys
 import time
 import warnings
 
 import numpy as np
-from sklearn.datasets import load_iris
+from sklearn.datasets import load_breast_cancer, load_iris
+from sklearn.preprocessing import StandardScaler
 
 
 def peak():
@@ -29,14 +32,22 @@ def main():
     from ckksml import CKKSParams
     from ckksml.sklearn import KNeighborsClassifier
 
-    backend = sys.argv[1] if len(sys.argv) > 1 else "ckksml-engine"
-    X, y = load_iris(return_X_y=True)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--backend", default="ckksml-engine")
+    parser.add_argument("--data", choices=["iris", "breast_cancer"], default="iris")
+    parser.add_argument("--samples", type=int, default=4)
+    args = parser.parse_args()
+    backend = args.backend
+    X, y = (load_iris if args.data == "iris" else load_breast_cancer)(return_X_y=True)
+    X = StandardScaler().fit_transform(X)
     order = np.random.default_rng(0).permutation(len(X))
-    train, test = order[:120], order[120:124]
+    train, test = order[:120], order[120 : 120 + args.samples]
     model = KNeighborsClassifier(n_neighbors=3, ckks_params=CKKSParams(backend=backend))
     model.fit(X[train], y[train]).compile(X[train])
     context = model.fhe_circuit_.context
-    print(f"{backend}: {os.cpu_count()} CPUs, ring {context.ring_dim}, depth {context.depth}", flush=True)
+    group = model.fhe_circuit_.samples_per_group
+    print(f"{backend}: {os.cpu_count()} CPUs, {args.data}, ring {context.ring_dim}, depth {context.depth}", flush=True)
+    print(f"{group} samples fit in one group", flush=True)
     start = time.perf_counter()
     model.fhe_circuit_.keygen()
     print(f"keys {time.perf_counter() - start:.0f} s, peak {peak():.1f} GiB", flush=True)

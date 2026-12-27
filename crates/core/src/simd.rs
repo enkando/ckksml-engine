@@ -9,6 +9,8 @@
 //! calls only on processors that have them.
 #![allow(unsafe_code)]
 
+use std::sync::OnceLock;
+
 /// Values processed together.
 pub(crate) const LANES: usize = 8;
 
@@ -35,16 +37,26 @@ pub(crate) enum Instructions {
     Neon,
 }
 
-/// The best instructions of the processor, if it has a fused multiply-add.
+/// The best instructions of the processor, if it has a fused multiply-add. `CKKSML_ENGINE_INSTRUCTIONS`, read once,
+/// can ask for less: `none`, or `avx2` on a processor with AVX-512. The results are the same.
 #[inline]
 pub(crate) fn instructions() -> Option<Instructions> {
     #[cfg(test)]
     if let Some(forced) = tests::FORCED.get() {
         return Some(forced);
     }
+    static CHOSEN: OnceLock<Option<Instructions>> = OnceLock::new();
+    *CHOSEN.get_or_init(|| choose(std::env::var("CKKSML_ENGINE_INSTRUCTIONS").ok().as_deref()))
+}
+
+/// The best instructions of the processor within the `limit`.
+fn choose(limit: Option<&str>) -> Option<Instructions> {
+    if limit == Some("none") {
+        return None;
+    }
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx512f") {
+        if limit != Some("avx2") && std::arch::is_x86_feature_detected!("avx512f") {
             return Some(Instructions::Avx512);
         }
         let avx2 = std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
@@ -625,6 +637,13 @@ pub(crate) mod tests {
             f();
         }
         FORCED.set(None);
+    }
+
+    #[test]
+    fn a_limit_never_gives_more_than_it_says() {
+        assert_eq!(choose(Some("none")), None);
+        assert_ne!(choose(Some("avx2")), Some(Instructions::Avx512));
+        assert_eq!(choose(Some("anything else")), choose(None));
     }
 
     struct Products<'a>(&'a mut [u64], &'a [u64], u64);

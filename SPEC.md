@@ -58,7 +58,8 @@ conditions and activations.
 Residues are integers of at most 50 bits, so a double holds them exactly, and a fused multiply-add gives both halves of
 a product. The transforms, key switching, sums and encryption are written once over a vector of eight doubles, and
 compiled for AVX-512, AVX2 and NEON. A processor with none of them uses integers. The results have the same bits in
-every case.
+every case. The environment variable `CKKSML_ENGINE_INSTRUCTIONS` limits the choice, to `none` or to `avx2`, which shows
+what the vectors contribute.
 
 Work is ordered by rows of the result: each row is converted, transformed, multiplied and divided without leaving the
 cache of one core.

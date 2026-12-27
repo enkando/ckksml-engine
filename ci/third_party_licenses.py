@@ -14,24 +14,27 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TARGET = ROOT / "THIRD_PARTY_LICENSES.txt"
 RULE = "=" * 80
+PYTHON, WEB = "ckksml-engine-python", "ckksml-engine-wasm"
 TARGETS = (
-    "x86_64-unknown-linux-gnu",
-    "aarch64-unknown-linux-gnu",
-    "x86_64-pc-windows-msvc",
-    "x86_64-apple-darwin",
-    "aarch64-apple-darwin",
+    ("x86_64-unknown-linux-gnu", PYTHON),
+    ("aarch64-unknown-linux-gnu", PYTHON),
+    ("x86_64-pc-windows-msvc", PYTHON),
+    ("x86_64-apple-darwin", PYTHON),
+    ("aarch64-apple-darwin", PYTHON),
+    ("wasm32-unknown-unknown", WEB),
 )
 
 
 def cargo(*arguments: str) -> str:
-    return subprocess.run(["cargo", *arguments], cwd=ROOT, check=True, capture_output=True, text=True).stdout
+    run = subprocess.run(["cargo", *arguments], cwd=ROOT, check=True, capture_output=True, encoding="utf-8")
+    return run.stdout
 
 
 def linked() -> set[tuple[str, str]]:
-    """(name, version) of the crates in the library, on any platform; build tools and macros are not in it."""
+    """(name, version) of the crates in the package, on any platform; build tools and macros are not in it."""
     found = set()
-    for target in TARGETS:
-        tree = cargo("tree", "--locked", "-p", "ckksml-engine-python", "-e", "normal,no-proc-macro", "--target", target)
+    for target, package in TARGETS:
+        tree = cargo("tree", "--locked", "-p", package, "-e", "normal,no-proc-macro", "--target", target)
         for line in tree.splitlines():
             name, version = line.lstrip("│├└─ ").split()[:2]
             found.add((name, version.removeprefix("v")))

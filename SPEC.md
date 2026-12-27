@@ -140,6 +140,11 @@ The parties and the server must follow the protocol, and the server must not col
 - The engine erases the memory in which it held a secret, a message or an error. It cannot erase the objects of Python
   that hold samples, results and stored keys.
 
+In a web page, the client is the same code compiled to WebAssembly, with the random numbers of the browser. Two more
+things have to be trusted there. The page itself comes from a server, and a server that changes it can read the samples
+before they are encrypted. And the browser compiles the code again, so nothing guarantees that operations on secret
+values take a constant time, or that the memory of a key is erased.
+
 ## Correctness
 
 - Every transform and sampler is compared with a direct, slow computation.
@@ -180,5 +185,6 @@ Experimental, with no external review.
 | Python package | implemented |
 | Use from ckksml, for every model without bootstrapping | implemented |
 | Exchange of ciphertexts with Lattigo | implemented |
+| Client for web browsers | implemented |
 | Bootstrapping | not included |
 | Keys shared by several data owners | implemented |

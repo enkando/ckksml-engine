@@ -30,6 +30,7 @@ Homepage = "https://github.com/enkando/ckksml-engine"
 manifest-path = "crates/python/Cargo.toml"
 module-name = "ckksml_engine._native"
 python-source = "python"
+include = [{ path = "python/ckksml_engine/web/*", format = "wheel" }]   # built by ci/build_web.sh
 
 [tool.pytest.ini_options]
 testpaths = ["python/tests"]

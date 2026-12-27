@@ -1,0 +1,20 @@
+[package]
+name = "ckksml-engine-wasm"
+description = "The client of ckksml-engine for web browsers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+doc = false
+
+[dependencies]
+ckksml-engine = { path = "../core" }
+zeroize = "1.9"
+wasm-bindgen = "0.2.131"
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }   # randomness from the browser

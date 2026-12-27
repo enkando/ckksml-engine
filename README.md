@@ -43,6 +43,12 @@ model.fit(X, y).compile(X)
 model.predict(X[:5], fhe="execute")     # encrypts, computes without decrypting, and decrypts the result
 ```
 
+## In a web page
+
+The package includes the client compiled to WebAssembly (360 KB): it creates the keys, encrypts and decrypts, with the
+bytes of the Python client. `ckksml.web.save_web_client` writes what a page needs for a model. An installation from the
+source needs `ci/build_web.sh` first.
+
 ## Benchmark
 
 `benchmarks/models.py` times the same models on the engine and on the other backends of ckksml. The `benchmark` workflow

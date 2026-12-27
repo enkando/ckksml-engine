@@ -150,6 +150,19 @@ The parties and the server must follow the protocol, and the server must not col
 - Each model must give the same predictions as its simulation in ckksml.
 - Vector implementations must give the same bits as the portable one.
 
+## Alternatives that were measured
+
+Each of these would add a part to the engine. The figures come from the models of `benchmarks/models.py`.
+
+- **Instructions for distances and activations.** Whole sums already have one relinearization and one rescaling: the 92
+  products of a support vector machine take 18 key switches. A separate instruction would run the same steps.
+- **Several levels in one prime** (Grafting, ePrint 2024/1014). Primes have at most 50 bits, so two levels share one
+  only with a scale of 25 bits. The error of a forest then goes from about 2e-6 to 1e-3. With three levels in two
+  primes, whose error is acceptable, the estimated gain is at most 1.2 times, and some models need a larger ring and
+  become slower.
+- **Matrix products with BLAS** (ePrint 2026/3066). The loops that they would replace take 15 to 17 % of the time of a
+  neural network, and the rest would not change.
+
 ## Status
 
 Experimental, with no external review.
@@ -166,6 +179,5 @@ Experimental, with no external review.
 | Python package | implemented |
 | Use from ckksml, for every model without bootstrapping | implemented |
 | Exchange of ciphertexts with Lattigo | implemented |
-| Instructions for distances, comparisons, conditions and activations | planned |
-| Bootstrapping | planned |
+| Bootstrapping | not included |
 | Keys shared by several data owners | implemented |

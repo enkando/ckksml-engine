@@ -9,7 +9,7 @@ add_executable(openfhe main.cpp)
 # OpenFHE_CXX_FLAGS has definitions that its headers need
 string(APPEND CMAKE_CXX_FLAGS " ${OpenFHE_CXX_FLAGS}")
 target_include_directories(openfhe SYSTEM PRIVATE ${OpenFHE_INCLUDE} ${OpenFHE_INCLUDE}/third-party/include
-  ${OpenFHE_INCLUDE}/core ${OpenFHE_INCLUDE}/pke)
+  ${OpenFHE_INCLUDE}/core ${OpenFHE_INCLUDE}/pke ${OpenFHE_INCLUDE}/binfhe)
 target_link_directories(openfhe PRIVATE ${OpenFHE_LIBDIR})
 target_link_libraries(openfhe PRIVATE ${OpenFHE_SHARED_LIBRARIES})
 target_compile_options(openfhe PRIVATE -Wall -Wextra)

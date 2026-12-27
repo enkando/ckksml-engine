@@ -265,6 +265,12 @@ impl Context {
         self.0.chain().modulus_bits()
     }
 
+    /// `key_bytes()`, for the versions of ckksml that ask for it.
+    #[getter]
+    fn bytes_per_key(&self) -> usize {
+        self.key_bytes(None)
+    }
+
     /// Bytes, stored, of the key of a rotation at `level`, or by default of the key of the products.
     #[pyo3(signature = (level = None))]
     fn key_bytes(&self, level: Option<usize>) -> usize {

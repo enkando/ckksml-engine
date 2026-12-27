@@ -1,0 +1,36 @@
+name: security
+
+# Estimates the cost of the known attacks on the largest parameters, with the current lattice estimator once a month.
+on:
+  push:
+    branches: [main]
+    paths: [crates/core/src/security.rs, ci/security.py, .github/workflows/security.yml]
+  pull_request:
+    paths: [crates/core/src/security.rs, ci/security.py, .github/workflows/security.yml]
+  schedule:
+    - cron: "0 5 1 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  estimate:
+    name: ${{ matrix.bits }} bits
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        bits: [128, 192, 256]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: malb/lattice-estimator
+          path: lattice-estimator
+          # a change is checked with a known version, the monthly run with the newest one
+          ref: ${{ github.event_name == 'schedule' && 'main' || '6876cd014402e136663b93143283fae37c455ff7' }}
+      - run: >
+          docker run --rm -v "$PWD:/work:ro" -w /work -e PYTHONDONTWRITEBYTECODE=1 sagemath/sagemath:10.10
+          sage -python ci/security.py --estimator lattice-estimator --bits ${{ matrix.bits }}

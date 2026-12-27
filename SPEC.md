@@ -25,11 +25,16 @@ Every other model is a program of ckksml on ciphertexts with slots. Its operatio
 | weighted sum | one division; the terms may come from any higher level |
 | rotation | one key switch |
 
-The backend in ckksml does not compute a product or a sum when the program asks for it. It collects the terms until
-another operation needs the value, and then asks the engine for the whole sum.
+The backend in ckksml does not compute anything when the model asks for it. It collects the terms of each sum, records
+the operations in a program, and gives the engine the whole program when the results are needed. The engine then knows
+everything that the model does:
 
-The plan is to turn more parts of the models into instructions: distances, comparisons of encrypted bits, products of
-conditions and activations.
+- Operations that do not depend on one another run at the same time, at most 32 of them. A single operation has little
+  work to share between cores, above all at the low levels.
+- A ciphertext is freed as soon as its last use ends.
+- Only what the results need is computed.
+- The results have the same bits as one operation after the other, whatever the number of threads.
+- The user can interrupt a run.
 
 ## Scheme
 
@@ -147,6 +152,7 @@ Experimental, with no external review.
 | Linear models: planning, encryption, evaluation, decryption | implemented |
 | Products, weighted sums, rotations and their evaluation keys | implemented |
 | Serialization of keys, models, ciphertexts, requests and responses | implemented |
+| Programs recorded first and run as a whole | implemented |
 | Python package | implemented |
 | Use from ckksml, for every model without bootstrapping | implemented |
 | Exchange of ciphertexts with Lattigo, for linear models | implemented |

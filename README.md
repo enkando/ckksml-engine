@@ -5,7 +5,9 @@ encrypts its samples, a server computes the predictions of its model without dec
 read the result.
 
 It is not a general homomorphic encryption library. Its operations are the ones that models are made of: a linear model
-is one instruction, and in the other models a whole sum of products has the cost of a single product.
+is one instruction, and in the other models a whole sum of products has the cost of a single product. The engine
+receives the computation of a model as a whole and runs at the same time the operations that do not depend on one
+another.
 
 **Experimental.** The cryptography has had no external review. Do not use it to protect real data.
 

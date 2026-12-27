@@ -198,7 +198,7 @@ impl SwitchKey {
                 w.bytes(seed.as_bytes());
                 self.parts.iter().for_each(|part| write_rows(w, &part.b));
             }
-            None => self.parts.iter().flat_map(|part| [&part.b, &part.a]).for_each(|rows| write_rows(w, rows)),
+            None => self.parts.iter().flat_map(|part| [&part.b[..], part.a()]).for_each(|rows| write_rows(w, rows)),
         }
     }
 

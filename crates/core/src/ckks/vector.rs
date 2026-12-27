@@ -39,6 +39,7 @@ impl Context {
 
     /// `x` rotated before its slots are permuted: `x.c1` times the secret of the key, under the new one, plus `x.c0`.
     pub(super) fn switch_with_vectors(&self, x: &Ciphertext, key: &SwitchKey) -> [Rows; 2] {
+        key.expand(self);
         let count = self.count(x.level);
         let digits = self.decompose(&x.c1, count);
         let sums = |row: usize, buffer: &mut [f64], s: [&mut [f64]; 2]| {
@@ -49,6 +50,7 @@ impl Context {
 
     /// `d[0] + d[1] s + d[2] s^2` as a ciphertext, divided by the prime of the level.
     pub(super) fn relinearize_with_vectors(&self, d: [&[u64]; 3], level: usize, key: &SwitchKey) -> [Rows; 2] {
+        key.expand(self);
         let (n, count) = (self.size(), self.count(level));
         let (kept, digits) = (count - 1, self.decompose(d[2], count));
         let sums = |row: usize, buffer: &mut [f64], s: [&mut [f64]; 2]| {
@@ -175,7 +177,7 @@ impl Context {
                 x: &mut *buffer,
                 products: Products {
                     q: self.vector(i).prime(),
-                    key: [&part.b[k * n..(k + 1) * n], &part.a[k * n..(k + 1) * n]],
+                    key: [&part.b[k * n..(k + 1) * n], &part.a()[k * n..(k + 1) * n]],
                     sums: [&mut *s0, &mut *s1],
                     reduce: j % 4 == 3 || j + 1 == digits.len(),
                 },

@@ -491,6 +491,7 @@ impl Context {
 
     /// `P d t` under the new secret, over the primes of the level and the special ones, where `t` is the old secret.
     fn switch(&self, d: &[u64], level: usize, key: &SwitchKey) -> [Rows; 2] {
+        key.expand(self);
         let (n, count) = (self.size(), self.count(level));
         let mut coefficients = Rows::copied(d);
         self.for_rows(&mut coefficients, |i, row| self.tables()[i].inverse(row));
@@ -515,7 +516,7 @@ impl Context {
                     table.forward(&mut raised);
                     &raised
                 };
-                let keys = part.b[at.clone()].iter().zip(&part.a[at.clone()]);
+                let keys = part.b[at.clone()].iter().zip(&part.a()[at.clone()]);
                 for (((s0, s1), &x), (&b, &a)) in s0.iter_mut().zip(&mut s1).zip(values).zip(keys) {
                     *s0 += u128::from(x) * u128::from(b);
                     *s1 += u128::from(x) * u128::from(a);

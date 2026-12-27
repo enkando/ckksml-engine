@@ -2,12 +2,14 @@
 //!
 //! An evaluation key encrypts another secret `t` under the secret `s`, once for each digit of the primes: part `j` is
 //! `(b, a)` with `b = e - a s + P t` modulo the primes of digit `j` and `b = e - a s` modulo the others, where `P` is
-//! the product of the special primes. The `a` are expanded from a public seed, so only the `b` are stored.
+//! the product of the special primes. The `a` are expanded from a public seed, so only the `b` are stored. Whoever makes
+//! the keys to send them does not hold the `a` either: they are expanded when a key is used, or when a server reads it.
 //!
 //! The key of a rotation has only the primes of the highest level where the rotation is used: it is the key for every
 //! level without the rows and the digits that nothing would read.
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use rayon::prelude::*;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -48,22 +50,13 @@ impl Secret {
 
 /// Uniform rows for the first `count` tables. The row of table `i` is stream `first + i` of the seed.
 pub(super) fn uniform(c: &Context, seed: &Seed, first: u64, count: usize) -> Rows {
-    uniform_for(c, seed, first, count, |row| row)
+    let mut out = Rows::unspecified(count * c.size());
+    c.for_rows(&mut out, |i, out| uniform_row(c, seed, first, i, out));
+    out
 }
 
-fn uniform_for(
-    c: &Context,
-    seed: &Seed,
-    first: u64,
-    rows: usize,
-    table: impl Fn(usize) -> usize + Sync + Send,
-) -> Rows {
-    let mut out = Rows::unspecified(rows * c.size());
-    c.for_rows(&mut out, |row, out| {
-        let i = table(row);
-        seed.sampler(first + i as u64).uniform(c.tables()[i].modulus(), out);
-    });
-    out
+fn uniform_row(c: &Context, seed: &Seed, first: u64, table: usize, out: &mut [u64]) {
+    seed.sampler(first + table as u64).uniform(c.tables()[table].modulus(), out);
 }
 
 /// Gaussian errors, from a seed that nobody else knows.
@@ -75,7 +68,14 @@ pub(super) fn errors(c: &Context, seed: &Seed, stream: u64) -> Integers {
 /// One digit of a [`SwitchKey`]: transformed rows for the primes of its level, then the special ones.
 pub(super) struct Part {
     pub(super) b: Rows,
-    pub(super) a: Rows,
+    a: OnceLock<Rows>,
+}
+
+impl Part {
+    /// The rows `a`, after [`SwitchKey::expand`].
+    pub(super) fn a(&self) -> &[u64] {
+        self.a.get().expect("the key was expanded")
+    }
 }
 
 /// Turns something multiplied by one secret into something multiplied by another.
@@ -96,7 +96,19 @@ impl SwitchKey {
     /// most `count` primes.
     fn new(c: &Context, count: usize, from: &[u64], to: &[u64]) -> Self {
         let seed = Seed::random();
-        Self { count, parts: Self::encrypt(c, count, &seed, Some(from), to), seed: Some(seed) }
+        let part = |b| Part { b, a: OnceLock::new() };
+        let parts = Self::shares(c, count, &seed, Some(from), to).into_iter().map(part).collect();
+        Self { count, parts, seed: Some(seed) }
+    }
+
+    /// Computes the rows `a` that are missing. It comes before each use of the key.
+    pub(super) fn expand(&self, c: &Context) {
+        let missing = |part: &Part| part.a.get().is_none();
+        let Some(seed) = self.seed.as_ref().filter(|_| self.parts.iter().any(missing)) else { return };
+        self.parts.par_iter().enumerate().for_each(|(j, part)| {
+            // on this thread only, so that a thread that waits for these rows never waits for itself
+            part.a.get_or_init(|| Self::rows_a_here(c, self.count, seed, j));
+        });
     }
 
     /// The row of a part for a row of a ciphertext with `count` primes and then the special ones.
@@ -104,8 +116,9 @@ impl SwitchKey {
         if row < count { row } else { row - count + self.count }
     }
 
-    /// Encryptions of `from`, or of zero, with the rows `a` of `seed`.
-    fn encrypt(c: &Context, count: usize, seed: &Seed, from: Option<&[u64]>, to: &[u64]) -> Vec<Part> {
+    /// The rows `b` that encrypt `from`, or zero, with the rows `a` of `seed`. When several parties make a key, each one
+    /// computes its share with them.
+    pub(super) fn shares(c: &Context, count: usize, seed: &Seed, from: Option<&[u64]>, to: &[u64]) -> Vec<Rows> {
         let noise = Seed::random();
         let digits = c.digits(count);
         let part = |(j, digit): (usize, &std::ops::Range<usize>)| {
@@ -113,29 +126,35 @@ impl SwitchKey {
             let mut b = Rows::unspecified(a.len());
             let masks = Masks { a: &a, s: to, plain: from.map(|from| (digit.clone(), from)) };
             c.transform_for(|row| c.table_of_row(row, count), &errors(c, &noise, j as u64), Some(&masks), &mut b);
-            Part { b, a }
+            b
         };
         digits.par_iter().enumerate().map(part).collect()
     }
 
     /// The rows `a` of digit `j`.
     fn rows_a(c: &Context, count: usize, seed: &Seed, j: usize) -> Rows {
-        uniform_for(c, seed, stream(j), count + c.chain().special.len(), |row| c.table_of_row(row, count))
+        let mut out = Rows::unspecified((count + c.chain().special.len()) * c.size());
+        c.for_rows(&mut out, |row, out| uniform_row(c, seed, stream(j), c.table_of_row(row, count), out));
+        out
     }
 
-    /// The rows `b` of the key that one party can compute, for the rows `a` that every party has.
-    pub(super) fn shares(c: &Context, count: usize, seed: &Seed, from: Option<&[u64]>, to: &[u64]) -> Vec<Rows> {
-        Self::encrypt(c, count, seed, from, to).into_iter().map(|part| part.b).collect()
+    /// [`SwitchKey::rows_a`] on this thread only.
+    fn rows_a_here(c: &Context, count: usize, seed: &Seed, j: usize) -> Rows {
+        let mut out = Rows::unspecified((count + c.chain().special.len()) * c.size());
+        for (row, out) in out.chunks_exact_mut(c.size()).enumerate() {
+            uniform_row(c, seed, stream(j), c.table_of_row(row, count), out);
+        }
+        out
     }
 
     /// The key with these rows `b` and `a`, for `count` primes.
     pub(super) fn from_both(count: usize, rows: impl Iterator<Item = (Rows, Rows)>) -> Self {
-        Self { count, seed: None, parts: rows.map(|(b, a)| Part { b, a }).collect() }
+        Self { count, seed: None, parts: rows.map(|(b, a)| Part { b, a: a.into() }).collect() }
     }
 
     /// The key with these rows `b` and the rows `a` of `seed`, for `count` primes.
     pub(super) fn from_rows(c: &Context, count: usize, seed: Seed, b: Vec<Rows>) -> Self {
-        let part = |(j, b)| Part { b, a: Self::rows_a(c, count, &seed, j) };
+        let part = |(j, b)| Part { b, a: Self::rows_a(c, count, &seed, j).into() };
         Self { count, parts: b.into_par_iter().enumerate().map(part).collect(), seed: Some(seed) }
     }
 }
@@ -231,5 +250,26 @@ impl EvaluationKeys {
     /// The key to rotate a ciphertext at `level` by `k` slots.
     pub(super) fn rotation(&self, level: usize, k: usize) -> Result<&Rotation, Error> {
         self.rotations.get(&k).filter(|r| level <= r.level).ok_or(Error::NoRotation(k))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ckks::Shape;
+
+    #[test]
+    fn a_new_key_holds_only_what_it_sends() {
+        let shape = Shape { n: 1 << 11, depth: 2, scale_bits: 40, base_bits: 60, special: 2, special_bits: 50 };
+        let c = Context::new(shape, None).expect("possible");
+        let s = Secret::random(&c);
+        let sent = EvaluationKeys::new(&c, &s, &c.steps(&[1]));
+        let bytes = sent.to_bytes();
+        let received = EvaluationKeys::from_bytes(&c, &bytes).expect("just written");
+        let parts = |keys: &EvaluationKeys| keys.rotations[&1].key.parts.iter().all(|part| part.a.get().is_some());
+        assert!(!parts(&sent) && parts(&received));
+        let x = c.encrypt(&s, &[1.0, 2.0, 3.0]);
+        let [here, there] = [&sent, &received].map(|keys| c.rotate(keys, &x, 1).expect("it has the key").to_bytes());
+        assert!(here == there && parts(&sent) && sent.to_bytes() == bytes);
     }
 }

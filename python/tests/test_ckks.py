@@ -160,7 +160,7 @@ def test_a_program_has_the_same_bits_as_its_operations(setup):
     t = program.rotate(p, 7)
     q = program.sub_plain(program.neg(program.add_number(program.add(t, p), 0.5)), v)
     q = program.sub(program.add_plain(q, v), program.sum([], [a], [2.0], 3))
-    assert (p.level, q.level) == (2, 2) and len(program) == 11    # two ciphertexts and nine operations
+    assert (p.level, q.level) == (2, 2) and len(program) == 11  # two ciphertexts and nine operations
     results = program.run(keys, [q, t, a])
     assert [r.to_bytes() for r in results] == [last.to_bytes(), turned.to_bytes(), a.to_bytes()]
 

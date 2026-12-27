@@ -1,5 +1,7 @@
 //! The operations on ciphertexts that ckksml runs its model programs with.
 
+mod multiparty;
+
 use std::sync::{Arc, RwLock};
 
 use ckksml_engine::ckks;
@@ -407,5 +409,6 @@ pub fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<EvaluationKeys>()?;
     m.add_class::<Ciphertext>()?;
     m.add_class::<Plaintext>()?;
+    multiparty::register(&m)?;
     parent.add_submodule(&m)
 }

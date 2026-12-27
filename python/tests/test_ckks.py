@@ -116,3 +116,26 @@ def test_results_do_not_depend_on_the_threads(setup):
         results.append(context.sum_of_products(keys, [(x, x)]).to_bytes())
     ckks.set_threads(before)
     assert results[0] == results[1]
+
+
+def test_parties_share_a_key(setup):
+    context, _, _ = setup
+    session, steps = bytes(range(32)), [1, 7]
+    parties, first = zip(*(ckks.Party.new(context, session, steps) for _ in range(3)), strict=True)
+    server, answer = ckks.Coordinator.new(context, session, steps, list(first))
+    keys = server.finish(context, [p.answer(context, answer) for p in parties])
+    x = np.random.default_rng(3).uniform(-1, 1, (3, context.slots))
+    a, b, c = (p.encrypt(context, v) for p, v in zip(parties, x, strict=True))
+    total = context.add(context.add(a, b), c)
+    result = context.rotate(keys, context.sum_of_products(keys, [(total, total)]), 7)
+    shares = [p.share(context, result, 1, 20.0) for p in parties]
+    moved = context.load_ciphertext(ckks.combine_shares(context, result, shares).to_bytes())
+    expected = np.roll(x.sum(0) ** 2, -7)
+    np.testing.assert_allclose(parties[1].decrypt(context, moved), expected, atol=1e-3)
+    assert np.abs(parties[0].decrypt(context, moved) - expected).max() > 1
+    with pytest.raises(RuntimeError, match="out of order"):
+        server.finish(context, [])
+    with pytest.raises(ValueError, match="no party 3"):
+        parties[0].share(context, result, 3, 20.0)
+    with pytest.raises(ValueError, match="malformed"):
+        ckks.combine_shares(context, result, [shares[0][:-1]])

@@ -124,7 +124,7 @@ fn damaged_vectors_and_keys() {
         assert_eq!(x.to_bytes(), data);
         c.decrypt(&secret, &x);
         let _ = c.sum_of_products(&keys, &[(&x, &fresh)]).and_then(|y| c.add(&x, &y));
-        let _ = c.unpack(&keys, std::slice::from_ref(&x), 512, 1);
+        let _ = c.unpack(&keys, std::slice::from_ref(&x), 512, 1, &[true]);
         true
     });
     attack("evaluation keys", &[keys_bytes], &all, |data| {

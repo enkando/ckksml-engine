@@ -209,6 +209,11 @@ def test_many_short_vectors_in_one_ciphertext(setup, period, count):
     assert len(separated) == count and all(x.level == 3 for x in separated)
     for row, x in zip(rows, separated, strict=True):
         np.testing.assert_allclose(context.decrypt(secret, x), np.tile(row, context.slots // period), atol=1e-6)
+    some = context.unpack(keys, received, period, count, [j % 3 == 1 for j in range(count)])
+    assert [x is not None for x in some] == [j % 3 == 1 for j in range(count)]
+    np.testing.assert_allclose(context.decrypt(secret, some[1])[:period], rows[1], atol=1e-6)
+    with pytest.raises(ValueError, match="one value for each row"):
+        context.unpack(keys, received, period, count, [True] * (count + 1))
 
 
 def test_vectors_that_cannot_be_packed(setup):

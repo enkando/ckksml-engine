@@ -5,7 +5,7 @@ mod program;
 
 use std::sync::{Arc, RwLock};
 
-use ckksml_engine::ckks;
+use ckksml_engine::ckks::{self, Error};
 use ckksml_engine::security::Security;
 use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -335,7 +335,9 @@ impl Context {
         Ok(packed.into_iter().map(|x| self.ciphertext(x)).collect())
     }
 
-    /// Separates the `count` rows of `period` values that `encrypt_packed` encrypted.
+    /// Separates the `count` rows of `period` values that `encrypt_packed` encrypted. With `wanted`, a boolean for each
+    /// row, the others are not computed, and `None` takes their places.
+    #[pyo3(signature = (keys, packed, period, count, wanted=None))]
     fn unpack(
         &self,
         py: Python,
@@ -343,13 +345,22 @@ impl Context {
         packed: Vec<Py<Ciphertext>>,
         period: usize,
         count: usize,
-    ) -> PyResult<Vec<Ciphertext>> {
+        wanted: Option<Vec<bool>>,
+    ) -> PyResult<Vec<Option<Ciphertext>>> {
         self.check(shapes(&[], &packed, &[]).into_iter().chain([keys.1]))?;
+        let most = self.0.packed_vectors(period);
+        if most == 0 || count.div_ceil(most) != packed.len() {
+            return Err(refuse(Error::OtherPacking)); // before memory for `count` rows
+        }
+        let wanted = wanted.unwrap_or_else(|| vec![true; count]);
+        if wanted.len() != count {
+            return Err(PyValueError::new_err("wanted must have one value for each row"));
+        }
         let rows = run(py, || {
             let packed: Vec<_> = packed.iter().map(|x| x.get().0.clone()).collect();
-            self.0.unpack(&keys.0, &packed, period, count)
+            self.0.unpack(&keys.0, &packed, period, count, &wanted)
         });
-        Ok(rows.map_err(refuse)?.into_iter().map(|x| self.ciphertext(x)).collect())
+        Ok(rows.map_err(refuse)?.into_iter().map(|x| x.map(|x| self.ciphertext(x))).collect())
     }
 
     /// Decrypts every slot. The errors in the values depend on the secret key: add noise to them before you show them to

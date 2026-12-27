@@ -1,14 +1,22 @@
 name: benchmark
 
-# Times the models on every backend. The machines are shared: compare the backends of one run, not two runs.
+# Times the models on every backend, or one request to a nearest-neighbour model, or looks for secrets in the time of the
+# client's operations. The machines are shared: compare the backends of one run, not two runs.
 on:
   workflow_dispatch:
+    inputs:
+      what:
+        description: What to run
+        type: choice
+        options: [models, neighbours, timing]
+        default: models
 
 permissions:
   contents: read
 
 jobs:
   models:
+    if: inputs.what == 'models'
     name: ${{ matrix.os }}, ${{ matrix.threads }} threads
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -26,3 +34,35 @@ jobs:
       - run: pip install . "ckksml[all-backends] @ git+https://github.com/enkando/ckksml"
       - run: grep -m1 "model name" /proc/cpuinfo || lscpu | grep "Model name"
       - run: python benchmarks/models.py --threads ${{ matrix.threads }}
+
+  neighbours:
+    if: inputs.what == 'neighbours'
+    name: nearest neighbours, ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: pip install . "ckksml @ git+https://github.com/enkando/ckksml"
+      - run: python benchmarks/neighbours.py
+
+  timing:
+    if: inputs.what == 'timing'
+    name: time of secrets, ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo run --release --example timing 120

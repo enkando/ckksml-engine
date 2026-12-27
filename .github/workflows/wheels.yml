@@ -76,8 +76,6 @@ jobs:
     name: clean install (${{ matrix.os }}, Python ${{ matrix.python }})
     needs: build
     runs-on: ${{ matrix.os }}
-    env:
-      CKKSML: ${{ inputs.ckksml || 'main' }}
     strategy:
       fail-fast: false
       matrix:
@@ -111,6 +109,14 @@ jobs:
       - name: Tests of the package
         # outside the checkout, so that the installed package is the one imported
         run: cp -r python/tests "$RUNNER_TEMP/tests" && cd "$RUNNER_TEMP" && python -m pytest -q -rs tests
+      - name: Version of ckksml for the next steps
+        env:
+          ASKED: ${{ inputs.ckksml }}
+        run: |
+          # the branch with the same name, when a change needs both repositories
+          branch="${ASKED:-${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}}"
+          [ -n "$ASKED" ] || git ls-remote --exit-code --heads https://github.com/enkando/ckksml "$branch" > /dev/null || branch=main
+          echo "CKKSML=$branch" | tee -a "$GITHUB_ENV"
       - name: ckksml at full security
         run: |
           curl -fsSL -o "$RUNNER_TEMP/ckksml.zip" https://github.com/enkando/ckksml/archive/$CKKSML.zip

@@ -32,6 +32,9 @@ everything that the model does:
 - Operations that do not depend on one another run at the same time, at most 32 of them. A single operation has little
   work to share between cores, above all at the low levels.
 - A ciphertext is freed as soon as its last use ends.
+- A public vector of the model is kept as its values, and encoded by the operation that needs it. Its encoding takes one
+  number for each coefficient and prime, so those of a large model together would take more memory than everything else.
+  Operations that need the same vector share the encoding, and the first gigabyte stays for the next requests.
 - Only what the results need is computed.
 - The results have the same bits as one operation after the other, whatever the number of threads.
 - The user can interrupt a run.

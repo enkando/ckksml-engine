@@ -17,7 +17,7 @@ use rayon::prelude::*;
 use super::cipher::Ciphertext;
 use super::context::Context;
 use super::integers::{Integers, Masks};
-use super::keys::{EvaluationKeys, Secret, SwitchKey, errors, normalized, rotation_target, uniform};
+use super::keys::{EvaluationKeys, Secret, Step, SwitchKey, errors, normalized, rotation_target, uniform};
 use super::memory::Rows;
 use crate::sample::{Seed, WideGaussian};
 
@@ -113,9 +113,14 @@ pub struct Coordinator {
 
 /// `x += y`.
 fn add(c: &Context, x: &mut Rows, y: &Rows) {
+    add_for(c, |row| row, x, y);
+}
+
+/// `x += y`, with the primes that `table` gives for each row.
+fn add_for(c: &Context, table: impl Fn(usize) -> usize + Sync + Send, x: &mut Rows, y: &Rows) {
     let n = c.size();
     c.for_rows(x, |i, row| {
-        let m = c.tables()[i].modulus();
+        let m = c.tables()[table(i)].modulus();
         row.iter_mut().zip(&y[i * n..]).for_each(|(x, &y)| *x = m.add(*x, y));
     });
 }
@@ -139,16 +144,17 @@ fn transformed(c: &Context, x: &Integers, count: usize) -> Rows {
 impl Party {
     /// Draws the secret of a party. Also returns its first message, for the server. Every party and the server use the
     /// same `session` and the same rotations.
-    pub fn new(c: &Context, session: &Seed, steps: &[usize]) -> (Self, Vec<u8>) {
+    pub fn new(c: &Context, session: &Seed, steps: &[Step]) -> (Self, Vec<u8>) {
         let (secret, temporary) = (Secret::random(c), Secret::random(c));
         let seed = Seed::random();
         let own = PublicKey { b: PublicKey::share(c, &seed, &secret), a: Rows::unspecified(0), seed };
         let relinearization = common(session, 0);
-        let secrets = SwitchKey::shares(c, &relinearization, Some(&secret.rows), &temporary.rows);
-        let zeros = SwitchKey::shares(c, &relinearization, None, &secret.rows);
-        let rotation = |&k: &usize| {
-            let target = rotation_target(c, &secret, k);
-            SwitchKey::shares(c, &common(session, k), Some(&secret.rows), &target)
+        let top = c.count(c.top());
+        let secrets = SwitchKey::shares(c, top, &relinearization, Some(&secret.rows), &temporary.rows);
+        let zeros = SwitchKey::shares(c, top, &relinearization, None, &secret.rows);
+        let rotation = |&Step { by, level }: &Step| {
+            let target = rotation_target(c, &secret, by);
+            SwitchKey::shares(c, c.count(level), &common(session, by), Some(&secret.rows), &target)
         };
         let share = FirstShare {
             own,
@@ -229,17 +235,12 @@ impl Party {
 
 impl Coordinator {
     /// Adds the first messages, one for each party in their order. Also returns the answer for every party.
-    pub fn new(
-        c: &Context,
-        session: &Seed,
-        steps: &[usize],
-        messages: &[&[u8]],
-    ) -> Result<(Self, Vec<u8>), ShareError> {
+    pub fn new(c: &Context, session: &Seed, steps: &[Step], messages: &[&[u8]]) -> Result<(Self, Vec<u8>), ShareError> {
         let steps = normalized(c, steps);
         let mut own = Vec::with_capacity(messages.len());
         let mut total: Option<Sums> = None;
         for message in messages {
-            let share = FirstShare::from_bytes(c, message, steps.len()).map_err(|_| ShareError::Malformed)?;
+            let share = FirstShare::from_bytes(c, message, &steps).map_err(|_| ShareError::Malformed)?;
             own.push(share.own);
             let Some((public, relinearization, rotations)) = &mut total else {
                 total = Some((share.public, share.relinearization, share.rotations));
@@ -249,12 +250,14 @@ impl Coordinator {
             for (x, y) in relinearization.iter_mut().flatten().zip(share.relinearization.iter().flatten()) {
                 add(c, x, y);
             }
-            for (x, y) in rotations.iter_mut().flatten().zip(share.rotations.iter().flatten()) {
-                add(c, x, y);
+            for ((x, y), step) in rotations.iter_mut().zip(&share.rotations).zip(&steps) {
+                x.iter_mut().zip(y).for_each(|(x, y)| add_for(c, |row| c.table_of_row(row, c.count(step.level)), x, y));
             }
         }
         let (public, relinearization, rotations) = total.filter(|_| messages.len() > 1).ok_or(ShareError::Malformed)?;
-        let key = |(&k, b)| (k, SwitchKey::from_rows(c, common(session, k), b));
+        let key = |(step, b): (&Step, _)| {
+            (step.by, SwitchKey::from_rows(c, c.count(step.level), common(session, step.by), b))
+        };
         let rotations = steps.iter().zip(rotations).map(key).collect();
         let joint = Joint {
             public: PublicKey { seed: session.derived(0), b: public, a: Rows::unspecified(0) },
@@ -287,7 +290,11 @@ impl Coordinator {
             zeros
         };
         let a = self.relinearization.into_iter().map(negated);
-        Ok(EvaluationKeys::from_switch_keys(c, SwitchKey::from_both(b.into_iter().zip(a)), self.rotations))
+        Ok(EvaluationKeys::from_switch_keys(
+            c,
+            SwitchKey::from_both(c.count(c.top()), b.into_iter().zip(a)),
+            self.rotations,
+        ))
     }
 }
 
@@ -323,7 +330,7 @@ mod tests {
         Context::new(shape, None).unwrap()
     }
 
-    fn session(c: &Context, count: usize, steps: &[usize]) -> (Vec<Party>, EvaluationKeys) {
+    fn session(c: &Context, count: usize, steps: &[Step]) -> (Vec<Party>, EvaluationKeys) {
         let seed = Seed::random();
         let (mut parties, first): (Vec<_>, Vec<_>) = (0..count).map(|_| Party::new(c, &seed, steps)).unzip();
         let first: Vec<&[u8]> = first.iter().map(Vec::as_slice).collect();
@@ -345,7 +352,7 @@ mod tests {
             if !vectors {
                 c.without_vectors();
             }
-            let (parties, keys) = session(&c, 3, &[1, 5]);
+            let (parties, keys) = session(&c, 3, &[Step { by: 1, level: 3 }, Step { by: 5, level: 2 }]);
             let keys = EvaluationKeys::from_bytes(&c, &keys.to_bytes()).unwrap();
             let x: Vec<Vec<f64>> =
                 (0..3).map(|p| (0..c.slots()).map(|i| ((i * (p + 2)) as f64 * 0.1).sin()).collect()).collect();
@@ -385,13 +392,13 @@ mod tests {
     fn wrong_messages_and_steps_are_refused() {
         let c = context();
         let seed = Seed::random();
-        let (mut party, first) = Party::new(&c, &seed, &[1]);
+        let (mut party, first) = Party::new(&c, &seed, &c.steps(&[1]));
         assert_eq!(party.encrypt(&c, &[1.0]).err(), Some(ShareError::OutOfOrder));
-        let new = |messages: &[&[u8]], steps: &[usize]| Coordinator::new(&c, &seed, steps, messages).err();
+        let new = |messages: &[&[u8]], steps: &[usize]| Coordinator::new(&c, &seed, &c.steps(steps), messages).err();
         assert_eq!(new(&[&first], &[1]), Some(ShareError::Malformed));
         assert_eq!(new(&[&first, &first], &[1, 2]), Some(ShareError::Malformed));
         assert_eq!(new(&[&first, &first[1..]], &[1]), Some(ShareError::Malformed));
-        let (server, answer) = Coordinator::new(&c, &seed, &[1], &[&first, &first]).unwrap();
+        let (server, answer) = Coordinator::new(&c, &seed, &c.steps(&[1]), &[&first, &first]).unwrap();
         assert_eq!(party.answer(&c, &first), Err(ShareError::Malformed));
         let second = party.answer(&c, &answer).unwrap();
         assert_eq!(party.answer(&c, &answer), Err(ShareError::OutOfOrder));

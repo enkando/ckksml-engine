@@ -95,16 +95,16 @@ fn damaged_vectors_and_keys() {
     let shape = Shape { n: 1 << 10, depth: 1, scale_bits: 40, base_bits: 50, special: 1, special_bits: 50 };
     let c = Context::new(shape, None).unwrap();
     let secret = Secret::random(&c);
-    let keys = EvaluationKeys::new(&c, &secret, &[1, 512]);
+    let keys = EvaluationKeys::new(&c, &secret, &c.steps(&[1, 512]));
     let fresh = c.encrypt(&secret, &[1.0, -2.0]);
     let product = c.sum_of_products(&keys, &[(&fresh, &fresh)]).unwrap();
     let ciphertexts = [fresh.to_bytes(), product.to_bytes()];
     let (keys_bytes, secret_bytes) = (keys.to_bytes(), secret.to_bytes().to_vec());
 
     let session = Seed::random();
-    let (mut a, first_a) = Party::new(&c, &session, &[1]);
-    let (_, first_b) = Party::new(&c, &session, &[1]);
-    let (_, joint) = Coordinator::new(&c, &session, &[1], &[&first_a, &first_b]).unwrap();
+    let (mut a, first_a) = Party::new(&c, &session, &c.steps(&[1]));
+    let (_, first_b) = Party::new(&c, &session, &c.steps(&[1]));
+    let (_, joint) = Coordinator::new(&c, &session, &c.steps(&[1]), &[&first_a, &first_b]).unwrap();
     let second = a.answer(&c, &joint).unwrap();
     let share = a.share(&c, &fresh, 0, 30.0).unwrap();
 
@@ -131,8 +131,9 @@ fn damaged_vectors_and_keys() {
         let Ok(keys) = EvaluationKeys::from_bytes(&c, data) else { return false };
         assert_eq!(keys.to_bytes(), data);
         c.rotate(&keys, &fresh, 0).unwrap();
-        for k in keys.steps() {
-            c.rotate(&keys, &fresh, k).unwrap();
+        for step in keys.steps() {
+            let x = c.at_level(&fresh, step.level).unwrap();
+            c.rotate(&keys, &x, step.by).unwrap();
         }
         true
     });
@@ -141,10 +142,10 @@ fn damaged_vectors_and_keys() {
     });
     attack("parameters", &[shape.to_bytes()], &all, |data| Shape::from_bytes(data).is_ok_and(|s| s.to_bytes() == data));
     attack("first message", std::slice::from_ref(&first_a), &all, |data| {
-        Coordinator::new(&c, &session, &[1], &[data, &first_b]).is_ok()
+        Coordinator::new(&c, &session, &c.steps(&[1]), &[data, &first_b]).is_ok()
     });
     attack("second message", std::slice::from_ref(&second), &all, |data| {
-        let (coordinator, _) = Coordinator::new(&c, &session, &[1], &[&first_a, &first_b]).unwrap();
+        let (coordinator, _) = Coordinator::new(&c, &session, &c.steps(&[1]), &[&first_a, &first_b]).unwrap();
         coordinator.finish(&c, &[data, &second]).is_ok()
     });
     attack("share of a decryption", std::slice::from_ref(&share), &all, |data| {
@@ -157,10 +158,10 @@ fn a_damaged_answer_to_the_parties() {
     let shape = Shape { n: 1 << 10, depth: 1, scale_bits: 40, base_bits: 50, special: 1, special_bits: 50 };
     let c = Context::new(shape, None).unwrap();
     let session = Seed::random();
-    let [first, other] = [0; 2].map(|_| Party::new(&c, &session, &[1]).1);
-    let (_, joint) = Coordinator::new(&c, &session, &[1], &[&first, &other]).unwrap();
+    let [first, other] = [0; 2].map(|_| Party::new(&c, &session, &c.steps(&[1])).1);
+    let (_, joint) = Coordinator::new(&c, &session, &c.steps(&[1]), &[&first, &other]).unwrap();
     let all = [first, joint.clone()];
-    attack("joint keys", &[joint], &all, |data| Party::new(&c, &session, &[1]).0.answer(&c, data).is_ok());
+    attack("joint keys", &[joint], &all, |data| Party::new(&c, &session, &c.steps(&[1])).0.answer(&c, data).is_ok());
 }
 
 #[test]

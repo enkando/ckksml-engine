@@ -6,7 +6,7 @@ use zeroize::Zeroizing;
 use super::chain::{Chain, Shape};
 use super::cipher::Ciphertext;
 use super::context::Context;
-use super::keys::{EvaluationKeys, Rotation, Secret, SwitchKey};
+use super::keys::{EvaluationKeys, Rotation, Secret, Step, SwitchKey};
 use super::memory::Rows;
 use super::multiparty::{FirstShare, Joint, PublicKey};
 use crate::sample::Seed;
@@ -19,11 +19,21 @@ fn write_rows(w: &mut Writer, rows: &[u64]) {
 
 /// Reads the first `count` rows, and checks every residue.
 fn read_rows(c: &Context, r: &mut Reader, count: usize) -> Result<Rows, Malformed> {
+    read_rows_for(c, r, count, |row| row)
+}
+
+/// Reads `count` rows, of the primes that `table` gives.
+fn read_rows_for(
+    c: &Context,
+    r: &mut Reader,
+    count: usize,
+    table: impl Fn(usize) -> usize + Sync + Send,
+) -> Result<Rows, Malformed> {
     let n = c.size(); // a multiple of 4: every row starts at a byte
     let raw = r.packed(count.checked_mul(n).ok_or(Malformed)?)?;
     let mut rows = Rows::unspecified(count * n);
     let read = |(i, (row, raw)): (usize, (&mut [u64], &[u8]))| {
-        let q = c.tables()[i].modulus().value();
+        let q = c.tables()[table(i)].modulus().value();
         unpack_all(raw, row)?;
         if row.iter().fold(true, |valid, &x| valid & (x < q)) { Ok(()) } else { Err(Malformed) }
     };
@@ -73,9 +83,10 @@ impl Secret {
     }
 }
 
-/// Reads rows over every prime, once for each digit.
-fn read_parts(c: &Context, r: &mut Reader) -> Result<Vec<Rows>, Malformed> {
-    c.chain().digits.iter().map(|_| read_rows(c, r, c.tables().len())).collect()
+/// Reads rows over the first `count` primes and the special ones, once for each digit.
+fn read_parts(c: &Context, r: &mut Reader, count: usize) -> Result<Vec<Rows>, Malformed> {
+    let rows = count + c.chain().special.len();
+    c.digits(count).iter().map(|_| read_rows_for(c, r, rows, |row| c.table_of_row(row, count))).collect()
 }
 
 /// Reads two polynomials over every prime, once for each digit.
@@ -107,16 +118,17 @@ impl FirstShare {
         w.finish()
     }
 
-    /// Reads a message with the shares of `rotations` rotations.
-    pub(super) fn from_bytes(c: &Context, data: &[u8], rotations: usize) -> Result<Self, Malformed> {
+    /// Reads a message with the shares of `rotations`.
+    pub(super) fn from_bytes(c: &Context, data: &[u8], rotations: &[Step]) -> Result<Self, Malformed> {
         let mut r = Reader::new(data, Kind::FirstShare)?;
-        if r.number()? != rotations {
+        if r.number()? != rotations.len() {
             return Err(Malformed);
         }
         let own = PublicKey::read(c, &mut r)?;
         let public = read_rows(c, &mut r, c.tables().len())?;
         let relinearization = read_pairs(c, &mut r)?;
-        let rotations = (0..rotations).map(|_| read_parts(c, &mut r)).collect::<Result<_, _>>()?;
+        let share = |step: &Step| read_parts(c, &mut r, c.count(step.level));
+        let rotations = rotations.iter().map(share).collect::<Result<_, _>>()?;
         r.finish()?;
         Ok(Self { own, public, relinearization, rotations })
     }
@@ -153,7 +165,7 @@ pub(super) fn second_share(parts: &[Rows]) -> Vec<u8> {
 /// Reads [`second_share`].
 pub(super) fn read_second_share(c: &Context, data: &[u8]) -> Result<Vec<Rows>, Malformed> {
     let mut r = Reader::new(data, Kind::SecondShare)?;
-    let parts = read_parts(c, &mut r)?;
+    let parts = read_parts(c, &mut r, c.count(c.top()))?;
     r.finish()?;
     Ok(parts)
 }
@@ -190,13 +202,16 @@ impl SwitchKey {
         }
     }
 
-    fn read(c: &Context, r: &mut Reader) -> Result<Self, Malformed> {
+    /// Reads a key for `count` primes. Only the one of the products can come without a seed.
+    fn read(c: &Context, r: &mut Reader, count: usize) -> Result<Self, Malformed> {
         match r.number()? {
             1 => {
                 let seed = Seed::from_bytes(r.array()?);
-                Ok(Self::from_rows(c, seed, read_parts(c, r)?))
+                Ok(Self::from_rows(c, count, seed, read_parts(c, r, count)?))
             }
-            0 => Ok(Self::from_both(read_pairs(c, r)?.into_iter().map(|[b, a]| (b, a)))),
+            0 if count == c.count(c.top()) => {
+                Ok(Self::from_both(count, read_pairs(c, r)?.into_iter().map(|[b, a]| (b, a))))
+            }
             _ => Err(Malformed),
         }
     }
@@ -209,7 +224,7 @@ impl EvaluationKeys {
         w.number(self.rotations.len());
         self.relinearization.write(&mut w);
         for (&k, rotation) in &self.rotations {
-            w.number(k);
+            w.number(k).number(rotation.level);
             rotation.key.write(&mut w);
         }
         w.finish()
@@ -222,23 +237,29 @@ impl EvaluationKeys {
         if count >= c.slots() {
             return Err(Malformed);
         }
-        let relinearization = SwitchKey::read(c, &mut r)?;
+        let relinearization = SwitchKey::read(c, &mut r, c.count(c.top()))?;
         let mut rotations = std::collections::BTreeMap::new();
         for _ in 0..count {
             let k = r.number()?;
             if k == 0 || k >= c.slots() || rotations.last_key_value().is_some_and(|(&last, _)| k <= last) {
                 return Err(Malformed);
             }
-            let key = SwitchKey::read(c, &mut r)?;
-            rotations.insert(k, Rotation { key, order: c.permutation(c.rotation(k)) });
+            let level = r.number()?;
+            if level > c.top() {
+                return Err(Malformed);
+            }
+            let key = SwitchKey::read(c, &mut r, c.count(level))?;
+            rotations.insert(k, Rotation::new(c, k, key));
         }
         r.finish()?;
         Ok(Self { relinearization, rotations })
     }
 
-    /// Bytes of one key in [`EvaluationKeys::to_bytes`].
-    pub fn bytes_per_key(chain: &Chain) -> usize {
-        let residues = chain.digits.len() * (chain.primes.len() + chain.special.len()) * chain.shape.n;
+    /// Bytes in [`EvaluationKeys::to_bytes`] of the key of a rotation at `level`, or of the one of the products, which
+    /// has the top level.
+    pub fn bytes_per_key(c: &Context, level: usize) -> usize {
+        let count = c.count(level.min(c.top()));
+        let residues = c.digits(count).len() * (count + c.chain().special.len()) * c.size();
         40 + residues * crate::modulus::MAX_BITS as usize / 8
     }
 }
@@ -288,10 +309,14 @@ mod tests {
         assert_eq!(Shape::from_bytes(&shape.to_bytes()), Ok(shape));
         let c = Context::new(shape, None).unwrap();
         let s = Secret::from_bytes(&c, &Secret::random(&c).to_bytes()).unwrap();
-        let keys = EvaluationKeys::new(&c, &s, &[3, 700]);
+        let steps = [Step { by: 3, level: 2 }, Step { by: 700, level: 1 }];
+        let keys = EvaluationKeys::new(&c, &s, &steps);
         let sent = keys.to_bytes();
-        assert_eq!(sent.len(), 14 + 3 * EvaluationKeys::bytes_per_key(c.chain()) + 16);
+        let sizes = [2, 2, 1].map(|level| EvaluationKeys::bytes_per_key(&c, level));
+        assert!(sizes[2] < sizes[1]);
+        assert_eq!(sent.len(), 14 + sizes.iter().sum::<usize>() + 32);
         let keys = EvaluationKeys::from_bytes(&c, &sent).unwrap();
+        assert!(keys.steps().eq([steps[0], Step { by: 700 % 512, level: 1 }]));
         let x: Vec<f64> = (0..512).map(f64::from).collect();
         let fresh = c.encrypt(&s, &x);
         let bytes = fresh.to_bytes();
@@ -309,7 +334,7 @@ mod tests {
         let c = Context::new(shape, None).unwrap();
         let s = Secret::random(&c);
         let ciphertext = c.encrypt(&s, &[1.0]).to_bytes();
-        let keys = EvaluationKeys::new(&c, &s, &[1]).to_bytes();
+        let keys = EvaluationKeys::new(&c, &s, &c.steps(&[1])).to_bytes();
         for (data, read) in [
             (&ciphertext, (|c, d| Ciphertext::from_bytes(c, d).is_ok()) as fn(&Context, &[u8]) -> bool),
             (&keys, |c, d| EvaluationKeys::from_bytes(c, d).is_ok()),

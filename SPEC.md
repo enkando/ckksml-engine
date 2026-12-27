@@ -46,6 +46,9 @@ everything that the model does:
   Homomorphic Encryption Security Standard (2018), which were computed with the attacks of that year.
 - Fresh ciphertexts are encrypted with the secret key. Their random part comes from one 32-byte seed for each request.
 - Each model asks only for the evaluation keys it uses. A linear model that returns scores needs none.
+- The key of a rotation has only the primes of the highest level where the model rotates by that number of slots. It is
+  the key for every level without the rows that nothing would read, so it reveals nothing more. Most models rotate near
+  the end, where few primes are left.
 
 ## Levels and key switching
 

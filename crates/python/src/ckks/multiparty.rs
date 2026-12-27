@@ -11,7 +11,7 @@ use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::PyBytes;
 
-use super::{Ciphertext, Context, EvaluationKeys, run, slots};
+use super::{Ciphertext, Context, EvaluationKeys, Rotation, run, slots};
 
 fn refuse(error: ShareError) -> PyErr {
     match error {
@@ -46,10 +46,10 @@ impl Party {
         py: Python<'py>,
         context: &Context,
         session: [u8; 32],
-        steps: Vec<usize>,
+        steps: Vec<Rotation>,
     ) -> (Self, Bound<'py, PyBytes>) {
         let c = &context.0;
-        let (party, message) = run(py, || ckks::Party::new(c, &Seed::from_bytes(session), &steps));
+        let (party, message) = run(py, || ckks::Party::new(c, &Seed::from_bytes(session), &super::steps(c, &steps)));
         (Self(Mutex::new(party), c.chain().shape), PyBytes::new(py, &message))
     }
 
@@ -101,11 +101,12 @@ impl Coordinator {
         py: Python<'py>,
         context: &Context,
         session: [u8; 32],
-        steps: Vec<usize>,
+        steps: Vec<Rotation>,
         messages: Vec<PyBackedBytes>,
     ) -> PyResult<(Self, Bound<'py, PyBytes>)> {
         let (c, messages) = (&context.0, borrowed(&messages));
-        let made = run(py, || ckks::Coordinator::new(c, &Seed::from_bytes(session), &steps, &messages));
+        let made =
+            run(py, || ckks::Coordinator::new(c, &Seed::from_bytes(session), &super::steps(c, &steps), &messages));
         let (coordinator, answer) = made.map_err(refuse)?;
         Ok((Self(Mutex::new(Some(coordinator)), c.chain().shape), PyBytes::new(py, &answer)))
     }

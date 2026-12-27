@@ -108,10 +108,12 @@ impl Client {
         self.secret.to_bytes().to_vec()
     }
 
-    /// The evaluation keys to send to the server, with the rotations by `steps` slots.
+    /// The evaluation keys to send to the server, with the rotations by `steps` slots. `levels` are the highest levels
+    /// where the server rotates by each of them, or empty for any level.
     #[wasm_bindgen(js_name = evaluationKeys)]
-    pub fn evaluation_keys(&self, steps: &[u32]) -> Vec<u8> {
-        let steps: Vec<usize> = steps.iter().map(|&k| k as usize).collect();
+    pub fn evaluation_keys(&self, steps: &[u32], levels: &[u32]) -> Vec<u8> {
+        let levels = levels.iter().map(|&level| level as usize).chain(std::iter::repeat(self.context.top()));
+        let steps: Vec<_> = steps.iter().zip(levels).map(|(&k, level)| ckks::Step { by: k as usize, level }).collect();
         ckks::EvaluationKeys::new(&self.context, &self.secret, &steps).to_bytes()
     }
 

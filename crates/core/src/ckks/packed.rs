@@ -129,7 +129,7 @@ impl Context {
         k: usize,
         shift: &[Vec<Factor>],
     ) -> Result<(Ciphertext, Ciphertext), Error> {
-        let rotation = keys.rotations.get(&k).ok_or(Error::NoRotation(k))?;
+        let rotation = keys.rotation(x.level, k)?;
         let (n, level, rotated) = (self.size(), x.level, self.before_rotation(&x, rotation));
         let half = |mut x: Rows, rotated: Rows| {
             let mut odd = Rows::unspecified(x.len());
@@ -190,7 +190,7 @@ mod tests {
         let s = Secret::random(&c);
         for (period, count) in [(1, 1), (1, 120), (1, 1024), (1, 1500), (8, 3), (8, 128), (8, 130), (256, 9), (1024, 2)]
         {
-            let keys = EvaluationKeys::new(&c, &s, &c.unpacking_steps(period, count));
+            let keys = EvaluationKeys::new(&c, &s, &c.steps(&c.unpacking_steps(period, count)));
             let x = vectors(period, count);
             let packed = c.encrypt_packed(&s, &x.iter().map(Vec::as_slice).collect::<Vec<_>>());
             assert_eq!(packed.len(), count.div_ceil(1024 / period));
@@ -212,7 +212,7 @@ mod tests {
         assert_eq!((c.packed_vectors(3), c.packed_vectors(2048), c.packed_vectors(1024)), (0, 0, 1));
         let x = vectors(8, 4);
         let packed = c.encrypt_packed(&s, &x.iter().map(Vec::as_slice).collect::<Vec<_>>());
-        let keys = EvaluationKeys::new(&c, &s, &[8]);
+        let keys = EvaluationKeys::new(&c, &s, &c.steps(&[8]));
         assert_eq!(c.unpack(&keys, &packed, 8, 4).err(), Some(Error::NoRotation(16)));
         assert_eq!(c.unpack(&keys, &packed, 8, 129).err(), Some(Error::OtherPacking));
         assert_eq!(c.unpack(&keys, &packed, 3, 4).err(), Some(Error::OtherPacking));

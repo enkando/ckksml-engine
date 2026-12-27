@@ -148,10 +148,25 @@ impl EvaluationKeys {
         PyBytes::new(py, &py.detach(|| self.0.to_bytes()))
     }
 
-    /// The rotations that the keys allow.
-    fn steps(&self) -> Vec<usize> {
-        self.0.steps().collect()
+    /// The rotations that the keys allow, as pairs of slots and highest level.
+    fn steps(&self) -> Vec<(usize, usize)> {
+        self.0.steps().map(|step| (step.by, step.level)).collect()
     }
+}
+
+/// A rotation: its slots, or its slots and the highest level where it happens.
+#[derive(FromPyObject)]
+enum Rotation {
+    AnyLevel(usize),
+    UpTo(usize, usize),
+}
+
+fn steps(c: &ckks::Context, rotations: &[Rotation]) -> Vec<ckks::Step> {
+    let step = |rotation: &Rotation| match *rotation {
+        Rotation::AnyLevel(by) => ckks::Step { by, level: c.top() },
+        Rotation::UpTo(by, level) => ckks::Step { by, level },
+    };
+    rotations.iter().map(step).collect()
 }
 
 /// A weight of a sum: a number or an encoded vector.
@@ -250,10 +265,10 @@ impl Context {
         self.0.chain().modulus_bits()
     }
 
-    /// Bytes of one evaluation key, stored.
-    #[getter]
-    fn bytes_per_key(&self) -> usize {
-        ckks::EvaluationKeys::bytes_per_key(self.0.chain())
+    /// Bytes, stored, of the key of a rotation at `level`, or by default of the key of the products.
+    #[pyo3(signature = (level = None))]
+    fn key_bytes(&self, level: Option<usize>) -> usize {
+        ckks::EvaluationKeys::bytes_per_key(&self.0, level.unwrap_or(self.0.top()))
     }
 
     /// A new secret key.
@@ -261,9 +276,11 @@ impl Context {
         SecretKey(run(py, || ckks::Secret::random(&self.0)), self.0.chain().shape)
     }
 
-    /// The evaluation keys, with the rotations by `steps` slots.
-    fn evaluation_keys(&self, py: Python, secret: &SecretKey, steps: Vec<usize>) -> PyResult<EvaluationKeys> {
+    /// The evaluation keys, with the `rotations`: numbers of slots, or pairs of slots and the highest level where the
+    /// rotation happens. A lower level makes a smaller key.
+    fn evaluation_keys(&self, py: Python, secret: &SecretKey, rotations: Vec<Rotation>) -> PyResult<EvaluationKeys> {
         self.check([secret.1])?;
+        let steps = steps(&self.0, &rotations);
         Ok(EvaluationKeys(run(py, || ckks::EvaluationKeys::new(&self.0, &secret.0, &steps)), secret.1))
     }
 

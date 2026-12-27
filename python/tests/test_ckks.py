@@ -33,7 +33,7 @@ def test_a_client_and_a_server_that_share_only_bytes(setup):
     same_client = context.load_secret_key(secret.to_bytes())
     got = context.decrypt(same_client, context.load_ciphertext(result.to_bytes()))
     np.testing.assert_allclose(got, np.roll(x**2 / 2 - x + x**3 + 3, -7), atol=1e-6)
-    assert result.level == 1 and server_keys.steps() == [1, 7]
+    assert result.level == 1 and server_keys.steps() == [(1, 3), (7, 3)]
 
 
 def test_one_sum_of_products_and_weighted_terms(setup):
@@ -55,7 +55,7 @@ def test_new_ciphertexts_take_half_the_bytes(setup):
     new = context.encrypt(secret, np.ones(4))
     used = context.at_level(new, 2)
     assert len(new.to_bytes()) < 0.7 * len(used.to_bytes())
-    assert abs(len(keys.to_bytes()) - 3 * context.bytes_per_key) < 100
+    assert abs(len(keys.to_bytes()) - 3 * context.key_bytes()) < 100
 
 
 def test_errors(setup):
@@ -224,3 +224,18 @@ def test_vectors_that_cannot_be_packed(setup):
     for period, count in [(4, 0), (3, 2), (4, 1000)]:
         with pytest.raises(RuntimeError, match="number of vectors"):
             context.unpack(keys, packed, period, count)
+
+
+def test_a_rotation_at_a_lower_level_has_a_smaller_key():
+    context = ckks.Context(4096, 3, 40, 60, 2, 50, None)
+    secret = context.secret_key()
+    keys = context.evaluation_keys(secret, [(5, 1), 7, (7, 0)])
+    assert keys.steps() == [(5, 1), (7, 3)]
+    assert context.key_bytes(1) < context.key_bytes(3) == context.key_bytes()
+    x = np.linspace(-1, 1, context.slots)
+    fresh = context.encrypt(secret, x)
+    square = context.sum_of_products(keys, [(fresh, fresh)])
+    fourth = context.sum_of_products(keys, [(square, square)])
+    np.testing.assert_allclose(context.decrypt(secret, context.rotate(keys, fourth, 5)), np.roll(x**4, -5), atol=1e-6)
+    with pytest.raises(RuntimeError, match="at this level"):
+        context.rotate(keys, square, 5)

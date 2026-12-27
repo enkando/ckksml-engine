@@ -11,7 +11,7 @@ const read = async (name) => new Uint8Array(await readFile(join(folder, name)));
 
 const client = new Client(...JSON.parse(shape), await read("secret.bin"));
 await writeFile(join(folder, "ours.bin"), client.encrypt(Float64Array.from(JSON.parse(vector))));
-await writeFile(join(folder, "keys.bin"), client.evaluationKeys(Uint32Array.of(1)));
+await writeFile(join(folder, "keys.bin"), client.evaluationKeys(Uint32Array.of(1, 2), Uint32Array.of(2, 0)));
 const refused = [];
 for (const wrong of [() => client.encrypt(Float64Array.of(NaN)), () => client.decrypt(new Uint8Array(9)),
                      () => new Client(4096, 3, 40, 60, 2, 50, 128)]) {

@@ -361,7 +361,7 @@ mod tests {
         let shape = Shape { n: 1 << 11, depth: 5, scale_bits: 40, base_bits: 60, special: 2, special_bits: 50 };
         let c = Context::new(shape, None).expect("possible");
         let s = Secret::random(&c);
-        let keys = EvaluationKeys::new(&c, &s, &[1, 5]);
+        let keys = EvaluationKeys::new(&c, &s, &c.steps(&[1, 5]));
         let x = (0..3).map(|k| c.encrypt(&s, &vec![0.1 * f64::from(k) + 0.3; 1 << 10])).collect();
         (c, keys, x)
     }

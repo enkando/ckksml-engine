@@ -157,7 +157,7 @@ impl Context {
         buffer: &mut [f64],
         s: [&mut [f64]; 2],
     ) {
-        let (n, i) = (self.size(), self.table_of_row(row, count));
+        let (n, i, k) = (self.size(), self.table_of_row(row, count), key.row(row, count));
         let [s0, s1] = s;
         for (j, (digit, part)) in digits.iter().zip(&key.parts).enumerate() {
             run(Accumulate {
@@ -167,7 +167,7 @@ impl Context {
                 x: &mut *buffer,
                 products: Products {
                     q: self.vector(i).prime(),
-                    key: [&part.b[i * n..(i + 1) * n], &part.a[i * n..(i + 1) * n]],
+                    key: [&part.b[k * n..(k + 1) * n], &part.a[k * n..(k + 1) * n]],
                     sums: [&mut *s0, &mut *s1],
                     reduce: j % 4 == 3 || j + 1 == digits.len(),
                 },

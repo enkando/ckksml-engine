@@ -75,13 +75,26 @@ pub(super) struct Masks<'a> {
 impl Context {
     /// Writes the transform of `x` in every row of `out`, with the masks. Nothing else of `x` is left in memory.
     pub(super) fn transform(&self, x: &Integers, masks: Option<&Masks>, out: &mut [u64]) {
+        self.transform_for(|row| row, x, masks, out);
+    }
+
+    /// [`Context::transform`] with the primes that `table` gives for each row. The rows of `a` are those of `out`, and
+    /// `s` and `plain` have every prime.
+    pub(super) fn transform_for(
+        &self,
+        table: impl Fn(usize) -> usize + Sync + Send,
+        x: &Integers,
+        masks: Option<&Masks>,
+        out: &mut [u64],
+    ) {
         let n = self.size();
         out.par_chunks_exact_mut(n).enumerate().for_each_init(
             || Zeroizing::new(vec![0.0; n]),
-            |buffer, (i, out)| {
+            |buffer, (row, out)| {
+                let i = table(row);
                 let (table, at) = (&self.tables()[i], i * n..(i + 1) * n);
                 let m = table.modulus();
-                let product = masks.map(|k| [&k.a[at.clone()], &k.s[at.clone()]]);
+                let product = masks.map(|k| [&k.a[row * n..(row + 1) * n], &k.s[at.clone()]]);
                 let plain = masks.and_then(|k| k.plain.as_ref()).filter(|(rows, _)| rows.contains(&i));
                 let plain = plain.map(|(_, t)| (&t[at], self.special_product()[i]));
                 if let Some(vector) = table.vector() {

@@ -81,7 +81,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NoLevelLeft => write!(f, "the computation is deeper than its parameters allow"),
-            Self::NoRotation(k) => write!(f, "there is no key to rotate by {k} slots"),
+            Self::NoRotation(k) => write!(f, "there is no key to rotate by {k} slots at this level"),
             Self::OtherLevel => write!(f, "the vector was encoded for another level"),
             Self::BadNumber => write!(f, "a number is too large or not finite"),
             Self::OtherPacking => write!(f, "the ciphertexts do not hold this number of vectors"),
@@ -422,7 +422,8 @@ impl Context {
         let (mut c0, mut c1) = (Rows::unspecified(total * n), Rows::unspecified(total * n));
         self.for_row_pairs(&mut c0, &mut c1, |row, r0, r1| {
             let i = self.table_of_row(row, count);
-            let (table, wide, at) = (&self.tables()[i], self.wide(i), i * n..(i + 1) * n);
+            let k = key.row(row, count);
+            let (table, wide, at) = (&self.tables()[i], self.wide(i), k * n..(k + 1) * n);
             let (mut raised, mut s0, mut s1) = (vec![0; n], vec![0_u128; n], vec![0_u128; n]);
             for ((digit, prepared), part) in digits.iter().zip(&key.parts) {
                 let values = if digit.contains(&row) {
@@ -464,7 +465,7 @@ impl Context {
         if k == 0 {
             return Ok(x.clone());
         }
-        let rotation = keys.rotations.get(&k).ok_or(Error::NoRotation(k))?;
+        let rotation = keys.rotation(x.level, k)?;
         let [s0, s1] = self.before_rotation(x, rotation);
         let n = self.size();
         let (mut c0, mut c1) = (Rows::unspecified(s0.len()), Rows::unspecified(s0.len()));
@@ -482,6 +483,7 @@ impl Context {
 mod tests {
     use super::*;
     use crate::ckks::chain::Shape;
+    use crate::ckks::keys::Step;
 
     struct Setup {
         c: Context,
@@ -495,7 +497,7 @@ mod tests {
         let c =
             Context::new(Shape { n: 1 << 11, depth, scale_bits, base_bits: 60, special, special_bits }, None).unwrap();
         let s = Secret::random(&c);
-        let keys = EvaluationKeys::new(&c, &s, &[1, 5, 1023]);
+        let keys = EvaluationKeys::new(&c, &s, &c.steps(&[1, 5, 1023]));
         let x = (0..c.slots()).map(|i| (i as f64 * 0.37).sin()).collect();
         let y = (0..c.slots()).map(|i| (i as f64 * 0.11).cos() * 1.5).collect();
         Setup { c, s, keys, x, y }
@@ -589,6 +591,31 @@ mod tests {
             }
         }
         assert_eq!(t.c.rotate(&t.keys, &x, 2).err(), Some(Error::NoRotation(2)));
+    }
+
+    #[test]
+    fn smaller_keys_for_lower_levels() {
+        // one, two and three primes in a digit, so that levels end inside of one
+        for special in [(1, 50), (2, 50), (3, 50)] {
+            let t = setup(6, 45, special);
+            let mut integers = Context::from_chain(t.c.chain().clone());
+            integers.without_vectors();
+            let x = t.c.encrypt(&t.s, &t.x);
+            for level in 0..6 {
+                let keys = EvaluationKeys::new(&t.c, &t.s, &[Step { by: 5, level }, Step { by: 7, level: 99 }]);
+                assert!(keys.steps().eq([Step { by: 5, level }, Step { by: 7, level: 6 }]));
+                for lower in 0..=level {
+                    let low = t.c.at_level(&x, lower).unwrap();
+                    let y = t.c.rotate(&keys, &low, 5).unwrap();
+                    check(&t, &y, 1e-7, |i| t.x[(i + 5) % 1024]);
+                    let other = integers.rotate(&keys, &low, 5).unwrap();
+                    assert!(y.c0[..] == other.c0[..] && y.c1[..] == other.c1[..]);
+                }
+                let high = t.c.at_level(&x, level + 1).unwrap();
+                assert_eq!(t.c.rotate(&keys, &high, 5).err(), Some(Error::NoRotation(5)));
+                check(&t, &t.c.rotate(&keys, &x, 7).unwrap(), 1e-7, |i| t.x[(i + 7) % 1024]);
+            }
+        }
     }
 
     #[test]

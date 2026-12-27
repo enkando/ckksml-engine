@@ -33,7 +33,7 @@ conditions and activations.
 
 ## Scheme
 
-- Ring `Z[X] / (X^n + 1)`, with `n` from 2^11 to 2^17 for linear models and from 2^12 to 2^17 for the others.
+- Ring `Z[X] / (X^n + 1)`, with `n` from 2^11 to 2^13 for linear models and from 2^12 to 2^17 for the others.
 - Residue number system with primes of at most 50 bits, which suits the vector units of x86-64 and ARM processors.
 - Uniform ternary secret and discrete Gaussian errors with standard deviation 3.19.
 - The size of the modulus for each `n` is bounded for at least 128 bits of classical security. Parameters above the
@@ -75,7 +75,7 @@ evaluation key.
   every score stays below the requested precision. The bound covers rounding and eight standard deviations of the
   encryption error.
 - Most of the work of the server is a matrix product modulo word-sized primes.
-- The response holds only the coefficients with results. The others would reveal partial sums of the weights.
+- The response holds only the coefficients with results.
 
 The module documentation of `linear` describes the two layouts.
 
@@ -83,8 +83,8 @@ The module documentation of `linear` describes the two layouts.
 
 Objects start with a format version and are read without trusting any length. A secret key is stored as the 32-byte seed
 it comes from. Residues take 50 bits each, so the request for one sample with 30 features and two primes has 447 bytes.
-Each plan has a random identifier, and data of another plan is refused. Parameters below the security level are refused
-when they are read, not only when they are planned.
+Each plan has a random identifier, and data of another plan is refused. The program that reads parameters states the
+security level that they must reach, and parameters below it are refused.
 
 Every implementation must agree on these choices:
 
@@ -102,10 +102,12 @@ Every implementation must agree on these choices:
 - The server follows the protocol but may study everything it receives. It never holds the secret key.
 - Decrypted CKKS results carry an error that depends on the secret key (Li and Micciancio, EUROCRYPT 2021). Results that
   leave the client need additional noise before they are shared.
-- The result reveals information about the model to the client. The engine does not hide the model from repeated
-  queries.
-- Arithmetic on secret values has no branches or memory accesses that depend on them. The engine
-  erases the memory in which it held a secret, a message or an error.
+- The engine protects the samples of the client, not the model. The client generates the random part of its request, so
+  the response to one request is enough to compute the weights of a linear model, and the errors in the results of the
+  other models depend on their weights. A server that must keep its model secret needs another protocol.
+- Arithmetic on secret values has no branches or memory accesses that depend on them.
+- The engine erases the memory in which it held a secret, a message or an error. It cannot erase the objects of Python
+  that hold samples, results and stored keys.
 
 ## Correctness
 

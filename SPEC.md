@@ -136,7 +136,8 @@ The parties and the server must follow the protocol, and the server must not col
 - The engine protects the samples of the client, not the model. The client generates the random part of its request, so
   the response to one request is enough to compute the weights of a linear model, and the errors in the results of the
   other models depend on their weights. A server that must keep its model secret needs another protocol.
-- Arithmetic on secret values has no branches or memory accesses that depend on them.
+- Arithmetic on secret values has no branches or memory accesses that depend on them. `crates/core/examples/timing.rs`
+  compares the time of the client's operations on a fixed secret and on random ones.
 - The engine erases the memory in which it held a secret, a message or an error. It cannot erase the objects of Python
   that hold samples, results and stored keys.
 

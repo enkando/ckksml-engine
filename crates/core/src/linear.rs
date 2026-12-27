@@ -28,7 +28,7 @@ use zeroize::Zeroizing;
 use crate::ckks::integers::round;
 use crate::modulus::{MAX_BITS, Modulus, Wide};
 use crate::ntt::Ntt;
-use crate::ring::{Ring, SecretKey};
+use crate::ring::{Ring, SecretKey, to_double};
 use crate::sample::{SIGMA, Seed};
 use crate::security::Security;
 use crate::wire::{Kind, Malformed, Reader, Writer};
@@ -499,7 +499,7 @@ impl Client {
         let (first, second) = (&plain[0], plain.get(1));
         let score = |i: usize| {
             let residues = [first[i], second.map_or(0, |r| r[i])];
-            self.spec.ring.center(&residues[..plain.len()]) as f64 / scale
+            to_double(self.spec.ring.center(&residues[..plain.len()])) / scale
         };
         Ok((0..response.samples * self.spec.outputs).map(score).collect())
     }

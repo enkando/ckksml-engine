@@ -15,6 +15,7 @@ use super::integers::Integers;
 use super::memory::Rows;
 use crate::modulus::{Factor, Modulus, Wide, reduce_once};
 use crate::ntt::Ntt;
+use crate::ring::to_double;
 use crate::security::Security;
 
 /// Below this number of residues, cheap loops run on one thread.
@@ -274,7 +275,7 @@ impl Context {
         let whole: i128 = moduli.iter().product();
         let value = |j: usize| {
             let x = (0..count).rev().fold(0, |acc, i| acc * moduli[i] + i128::from(digits[i * n + j]));
-            (x - (whole & !((2 * x - whole) >> 127))) as f64
+            to_double(x - (whole & !((2 * x - whole) >> 127)))
         };
         (0..n).map(value).collect()
     }

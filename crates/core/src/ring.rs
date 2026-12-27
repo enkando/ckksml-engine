@@ -61,6 +61,16 @@ impl Ring {
     }
 }
 
+/// `x` as a double, for `|x| < 2^126`, within one unit in the last place. The conversion of the compiler is a routine of
+/// its library, and nothing says that its time does not depend on the value.
+pub(crate) fn to_double(x: i128) -> f64 {
+    const PART: u32 = 42;
+    let part = |i: u32| ((x >> (i * PART)) as i64 & ((1 << PART) - 1)) as f64;
+    let unit = (1_u64 << PART) as f64;
+    // the highest part has the sign
+    (((x >> (2 * PART)) as i64 as f64) * unit + part(1)) * unit + part(0)
+}
+
 /// A secret key: a uniform ternary polynomial. Erased from memory when dropped.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct SecretKey {
@@ -107,6 +117,18 @@ impl SecretKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_integers_become_the_nearest_doubles() {
+        for bits in 0..126 {
+            for x in [1_i128 << bits, (1 << bits) - 1, (1 << bits) + 12_345, 0x5a5a_1234_9876_fedc_i128 % (1 << bits)] {
+                for x in [x, -x] {
+                    let (got, exact) = (to_double(x), x as f64);
+                    assert!((got - exact).abs() <= exact.abs() * f64::EPSILON, "{x}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn insecure_rings_are_refused() {

@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "ckksml-engine"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "chacha20",
  "getrandom",
@@ -44,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "ckksml-engine-python"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "ckksml-engine",
  "numpy",
@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "ckksml-engine-wasm"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "ckksml-engine",
  "getrandom",

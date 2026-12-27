@@ -25,6 +25,9 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://github.com/enkando/ckksml-engine"
+Documentation = "https://ckksml.org"
+Specification = "https://github.com/enkando/ckksml-engine/blob/main/SPEC.md"
+Issues = "https://github.com/enkando/ckksml-engine/issues"
 
 [tool.maturin]
 manifest-path = "crates/python/Cargo.toml"

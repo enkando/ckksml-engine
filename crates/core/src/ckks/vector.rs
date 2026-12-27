@@ -95,13 +95,15 @@ impl Context {
         let (n, m) = (self.size(), self.tables()[i].modulus());
         let at = i * n..(i + 1) * n;
         let vectors = vector_rows(terms, transformed, i, n);
-        let row =
-            |((&(x, _), &number), vector): ((&(&'a Ciphertext, Weight<'a>), &i128), Option<&'a [u64]>)| WeightedRow {
+        let mut rows = Vec::with_capacity(terms.len());
+        for (((x, _), &number), vector) in terms.iter().zip(numbers).zip(vectors) {
+            rows.push(WeightedRow {
                 x: [Row::new(&x.c0, &at), Row::new(&x.c1, &at)],
                 number: m.from_integer(number),
                 vector: vector.map(|w| Row(w.as_chunks().0)),
-            };
-        terms.iter().zip(numbers).zip(vectors).map(row).collect()
+            });
+        }
+        rows
     }
 
     /// The sums of `x0 y0`, `x0 y1 + x1 y0` and `x1 y1` over the products, with the terms of a weighted sum added to the

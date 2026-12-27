@@ -10,10 +10,8 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use rayon::prelude::*;
-
 use super::cipher::{Ciphertext, Error, Weight};
-use super::constant::Constant;
+use super::constant::{Constant, Constants};
 use super::context::Context;
 use super::keys::EvaluationKeys;
 
@@ -58,6 +56,18 @@ impl Step {
             | Self::AddPlain(x, _)
             | Self::SubPlain(x, _)
             | Self::Rotate(x, _)) => vec![x],
+        }
+    }
+
+    /// The public vectors that it reads.
+    fn constants(&self) -> Vec<usize> {
+        match self {
+            Self::Sum { terms, .. } => {
+                let vector = |(_, w): &(usize, Factor)| if let Factor::Vector(p) = w { Some(*p) } else { None };
+                terms.iter().filter_map(vector).collect()
+            }
+            &(Self::AddPlain(_, p) | Self::SubPlain(_, p)) => vec![p],
+            _ => vec![],
         }
     }
 }
@@ -209,7 +219,7 @@ struct Run<'a> {
     keys: &'a EvaluationKeys,
     program: &'a Program,
     inputs: &'a [&'a Ciphertext],
-    constants: &'a [&'a Constant],
+    constants: Constants<'a>,
     stop: &'a AtomicBool,
     /// For each value, the operations that read it.
     followers: Vec<Vec<usize>>,
@@ -246,6 +256,7 @@ impl<'a> Run<'a> {
         let result = if stopped { Err(Error::Stopped) } else { self.compute(i, &operands) };
         let read: Vec<usize> = operands.iter().map(|(x, _)| *x).collect();
         drop(operands);
+        self.program.steps[i].constants().into_iter().for_each(|p| self.constants.read(p));
         let mut unused = Vec::new(); // dropped after the lock
         let mut state = self.state();
         state.running -= 1;
@@ -283,28 +294,21 @@ impl<'a> Run<'a> {
                     &operands.iter().find(|(o, _)| *o == v).expect("each operand is there").1
                 };
                 let products: Vec<_> = products.iter().map(|&(x, y)| (at(x), at(y))).collect();
-                let vector = |&(_, w): &(usize, Factor)| match w {
-                    Factor::Number(_) => None,
-                    Factor::Vector(p) => Some(self.constants[p].for_operation(c)),
+                let vectors = self.constants.get(c, &self.program.steps[i].constants());
+                let mut vectors = vectors.iter();
+                let weight = |&(x, w): &(usize, Factor)| match w {
+                    Factor::Number(w) => (at(x), Weight::Number(w)),
+                    Factor::Vector(_) => (at(x), Weight::Vector(vectors.next().expect("there is one for each"))),
                 };
-                let vectors: Vec<_> = terms.par_iter().map(vector).collect();
-                let mut weighted = Vec::with_capacity(terms.len());
-                for (&(x, w), vector) in terms.iter().zip(&vectors) {
-                    let weight = match (w, vector) {
-                        (_, Some(vector)) => Weight::Vector(vector),
-                        (Factor::Number(w), _) => Weight::Number(w),
-                        (Factor::Vector(_), None) => unreachable!("it was just encoded"),
-                    };
-                    weighted.push((at(x), weight));
-                }
+                let weighted: Vec<_> = terms.iter().map(weight).collect();
                 c.sum(self.keys, &products, &weighted, *level)
             }
             Step::Add(..) => c.add(x(0), x(1)),
             Step::Sub(..) => c.sub(x(0), x(1)),
             Step::Neg(_) => Ok(c.neg(x(0))),
             Step::AddNumber(_, value) => c.add_number(x(0), *value),
-            Step::AddPlain(_, p) => c.add_plain(x(0), &self.constants[*p].for_operation(c)),
-            Step::SubPlain(_, p) => c.sub_plain(x(0), &self.constants[*p].for_operation(c)),
+            Step::AddPlain(_, p) => c.add_plain(x(0), &self.constants.get(c, &[*p])[0]),
+            Step::SubPlain(_, p) => c.sub_plain(x(0), &self.constants.get(c, &[*p])[0]),
             Step::Rotate(_, k) => c.rotate(self.keys, x(0), *k),
         }
     }
@@ -328,7 +332,7 @@ impl Context {
             return Err(Error::OtherLevel);
         }
         let count = program.len();
-        let mut readers = vec![0; count];
+        let (mut readers, mut constant_readers) = (vec![0; count], vec![0; constants.len()]);
         outputs.iter().for_each(|&x| readers[x] += 1);
         let (mut followers, mut missing) = (vec![Vec::new(); count], vec![0; count]);
         let mut ready = BinaryHeap::new();
@@ -336,6 +340,7 @@ impl Context {
             if readers[i] == 0 {
                 continue; // nothing needs it
             }
+            program.steps[i].constants().into_iter().for_each(|p| constant_readers[p] += 1);
             for x in program.steps[i].operands() {
                 readers[x] += 1;
                 if !matches!(program.steps[x], Step::Input(_)) {
@@ -350,6 +355,7 @@ impl Context {
         let state = State { ready, missing, readers, values: vec![None; count], running: 0, error: None };
         let most = rayon::current_num_threads().min(MOST);
         let state = Mutex::new(state);
+        let constants = Constants::new(constants, constant_readers);
         let run = Run { context: self, keys, program, inputs, constants, stop, followers, most, state };
         rayon::scope(|scope| run.start(scope, &mut run.state()));
         let state = run.state();

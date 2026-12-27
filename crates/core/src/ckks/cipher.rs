@@ -171,6 +171,16 @@ impl Context {
         Plain { form: Form::Rows(self.transform_slots(slots, self.scale(level), self.count(level))), level }
     }
 
+    /// [`Context::encode`] on this thread only.
+    pub(super) fn encode_here(&self, slots: &[f64], level: usize) -> Plain {
+        let (n, x) = (self.size(), self.integers(slots, self.scale(level)));
+        let (mut rows, mut buffer) = (Rows::unspecified(self.count(level) * n), Rows::unspecified(n));
+        rows.chunks_exact_mut(n)
+            .enumerate()
+            .for_each(|(i, row)| self.transform_row((i, i), &x, None, &mut buffer, row));
+        Plain { form: Form::Rows(rows), level }
+    }
+
     /// [`Context::encode`] for a vector that is used once: each operation transforms it, one row at a time.
     pub(super) fn encode_coefficients(&self, slots: &[f64], level: usize) -> Plain {
         Plain { form: Form::Coefficients(self.integers(slots, self.scale(level))), level }

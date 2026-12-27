@@ -97,6 +97,23 @@ Every implementation must agree on these choices:
 - The polynomial of feature `f` in group `g` modulo prime number `p` comes from stream
   `(g * features + f) * primes + p` of the seed of the request.
 
+## Keys shared by several parties
+
+The secret key is the sum of one ternary secret for each party. The protocol is the one of Mouchet, Troncoso-Pastoriza,
+Bossuat and Hubaux (PETS 2021):
+
+- In the first round each party sends its shares of the public key and of the rotation keys, encryptions of its secret
+  under a temporary one, encryptions of zero, and a public key of its own. The server adds them.
+- In the second round each party sends its share of the relinearization key. It is the sum of the two shares of the
+  paper, so the server learns less than there.
+- The polynomials that the parties have in common come from a public seed of the session, with one derived seed for each
+  key. Every session draws new secrets.
+- To give a result to one party, every party sends a share that moves the ciphertext to the key of that party. The errors
+  of a share have standard deviation 2^30 unless the program chooses another one. They are sums of multiples of the usual
+  errors, which gives a discrete Gaussian in a time that does not depend on the values.
+
+The parties and the server must follow the protocol, and the server must not collude with a party.
+
 ## Threat model
 
 - The server follows the protocol but may study everything it receives. It never holds the secret key.
@@ -135,4 +152,4 @@ Experimental, with no external review.
 | Exchange of ciphertexts with Lattigo, for the other models | planned |
 | Instructions for distances, comparisons, conditions and activations | planned |
 | Bootstrapping | planned |
-| Keys shared by several data owners | not implemented |
+| Keys shared by several data owners | implemented |

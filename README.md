@@ -16,7 +16,7 @@ is one instruction, and in the other models a whole sum of products has the cost
 The engine is a backend of [ckksml](https://github.com/enkando/ckksml), next to OpenFHE, SEAL and Lattigo. ckksml
 trains and compiles the models, with the interface of scikit-learn; the engine does the encrypted computation when a
 model asks for it by name. It runs every model of ckksml, except those that need
-bootstrapping. These, and keys shared by several data owners, need the Lattigo backend.
+bootstrapping, which need the Lattigo backend. Several data owners can share a key.
 
 It runs on Linux, Windows and macOS, on x86-64 and ARM processors, and uses AVX-512, AVX2 or NEON when the processor has
 them. There are no published packages yet. With Python 3.12 or newer and [Rust](https://rustup.rs) installed:

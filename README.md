@@ -11,7 +11,7 @@ another.
 
 **Experimental.** The cryptography has had no external review. Do not use it to protect real data.
 
-`SPEC.md` describes the design, the parameters and what is implemented.
+[`SPEC.md`](https://github.com/enkando/ckksml-engine/blob/main/SPEC.md) describes the design, the parameters and what is implemented.
 
 ## Use
 
@@ -21,12 +21,14 @@ model asks for it by name. It runs every model of ckksml, except those that need
 bootstrapping, which need the Lattigo backend. Several data owners can share a key.
 
 It runs on Linux, Windows and macOS, on x86-64 and ARM processors, and uses AVX-512, AVX2 or NEON when the processor has
-them. There are no published packages yet. With Python 3.12 or newer and [Rust](https://rustup.rs) installed:
+them. It needs Python 3.12 or newer:
 
 ```bash
-pip install git+https://github.com/enkando/ckksml-engine
-pip install git+https://github.com/enkando/ckksml
+pip install ckksml ckksml-engine
 ```
+
+To build it from the source, install [Rust](https://rustup.rs) and run
+`pip install git+https://github.com/enkando/ckksml-engine`.
 
 ```python
 from ckksml import CKKSParams

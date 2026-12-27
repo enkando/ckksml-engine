@@ -195,3 +195,32 @@ def test_a_program_stops_when_the_user_interrupts_it(setup):
     with pytest.raises(KeyboardInterrupt):
         program.run(keys, [x])
     assert time.monotonic() - start < 10
+
+
+@pytest.mark.parametrize("period, count", [(1, 5), (64, 32), (64, 45), (2048, 2)])
+def test_many_short_vectors_in_one_ciphertext(setup, period, count):
+    context, secret, _ = setup
+    rows = np.random.default_rng(2).uniform(-1, 1, (count, period))
+    keys = context.evaluation_keys(secret, context.unpacking_steps(period, count))
+    packed = context.encrypt_packed(secret, rows)
+    assert len(packed) == -(-count * period // context.slots)
+    received = [context.load_ciphertext(x.to_bytes()) for x in packed]
+    separated = context.unpack(keys, received, period, count)
+    assert len(separated) == count and all(x.level == 3 for x in separated)
+    for row, x in zip(rows, separated, strict=True):
+        np.testing.assert_allclose(context.decrypt(secret, x), np.tile(row, context.slots // period), atol=1e-6)
+
+
+def test_vectors_that_cannot_be_packed(setup):
+    context, secret, keys = setup
+    for shape in [(2, 3), (1, 4096), (0, 4), (2, 0)]:
+        with pytest.raises(ValueError, match="cannot repeat"):
+            context.encrypt_packed(secret, np.zeros(shape))
+    with pytest.raises(ValueError, match="too large or not finite"):
+        context.encrypt_packed(secret, np.full((1, 4), np.nan))
+    packed = context.encrypt_packed(secret, np.zeros((2, 4)))
+    with pytest.raises(RuntimeError, match="no key to rotate"):
+        context.unpack(keys, packed, 4, 2)
+    for period, count in [(4, 0), (3, 2), (4, 1000)]:
+        with pytest.raises(RuntimeError, match="number of vectors"):
+            context.unpack(keys, packed, period, count)

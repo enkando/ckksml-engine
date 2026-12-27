@@ -111,6 +111,20 @@ Every implementation must agree on these choices:
   transformed. The random polynomial modulo prime number `p` comes from stream `p` of that seed. Slot `j` is the value
   of the message at `exp(i pi 5^j / n)`.
 
+## Many short vectors in one ciphertext
+
+Trees and support vector machines take vectors that repeat a few values, one for each sample, in all the slots. Such a
+vector is a polynomial in a power of `X`, and its other coefficients are free:
+
+- With `s` slots, `m` vectors of `p` values, `m` a power of two and `m p <= s`, vector `j` is in the coefficients of
+  `X^(j s / (m p) + i s / p)`, at `1 / m` of the scale of the top level.
+- The server separates them in `log2 m` stages, as in SealPIR (Angel, Chen, Laine and Setty, IEEE S&P 2018). Stage `k`
+  rotates by `p m / 2^(k + 1)` slots. The sum with the rotation has the even vectors, and the difference, times a power of
+  `X`, the odd ones. Each stage doubles the message, so the vectors end at the scale of the level. No level is used.
+- `m` vectors take at most `m - 1` rotations, and the keys of `log2 m` of them.
+
+The server learns the number of vectors and their length, as it does when each one has a ciphertext.
+
 ## Keys shared by several parties
 
 The secret key is the sum of one ternary secret for each party. The protocol is the one of Mouchet, Troncoso-Pastoriza,

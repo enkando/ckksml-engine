@@ -7,7 +7,7 @@ use std::sync::{Arc, RwLock};
 
 use ckksml_engine::ckks;
 use ckksml_engine::security::Security;
-use numpy::{PyArray1, PyReadonlyArray1};
+use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -167,11 +167,16 @@ fn slots(c: &ckks::Context, x: &PyReadonlyArray1<f64>) -> PyResult<Zeroizing<Vec
     if x.len() > c.slots() {
         return Err(PyValueError::new_err(format!("{} values do not fit in {} slots", x.len(), c.slots())));
     }
+    check_values(c, &x)?;
+    Ok(x)
+}
+
+fn check_values(c: &ckks::Context, x: &[f64]) -> PyResult<()> {
     let largest = x.iter().fold(0.0_f64, |m, v| if v.is_nan() { f64::INFINITY } else { m.max(v.abs()) });
     if largest * c.scale(c.top()) >= 2_f64.powi(95) {
         return Err(PyValueError::new_err("the vector has values that are too large or not finite"));
     }
-    Ok(x)
+    Ok(())
 }
 
 impl Context {
@@ -285,6 +290,43 @@ impl Context {
         self.check([secret.1])?;
         let x = slots(&self.0, &x)?;
         Ok(self.ciphertext(run(py, || self.0.encrypt(&secret.0, &x))))
+    }
+
+    /// The rotations with which a server separates `count` vectors of `period` values.
+    fn unpacking_steps(&self, period: usize, count: usize) -> Vec<usize> {
+        self.0.unpacking_steps(period, count)
+    }
+
+    /// Encrypts the rows of an array in as few ciphertexts as possible. The number of columns is a power of two, and
+    /// `unpack` gives one ciphertext for each row, which repeats it in all the slots.
+    fn encrypt_packed(&self, py: Python, secret: &SecretKey, rows: PyReadonlyArray2<f64>) -> PyResult<Vec<Ciphertext>> {
+        self.check([secret.1])?;
+        let rows = rows.as_array();
+        let period = rows.ncols();
+        if rows.nrows() == 0 || self.0.packed_vectors(period) == 0 {
+            return Err(PyValueError::new_err("the slots cannot repeat rows of this length"));
+        }
+        let values = Zeroizing::new(rows.iter().copied().collect::<Vec<_>>());
+        check_values(&self.0, &values)?;
+        let packed = run(py, || self.0.encrypt_packed(&secret.0, &values.chunks_exact(period).collect::<Vec<_>>()));
+        Ok(packed.into_iter().map(|x| self.ciphertext(x)).collect())
+    }
+
+    /// Separates the `count` rows of `period` values that `encrypt_packed` encrypted.
+    fn unpack(
+        &self,
+        py: Python,
+        keys: &EvaluationKeys,
+        packed: Vec<Py<Ciphertext>>,
+        period: usize,
+        count: usize,
+    ) -> PyResult<Vec<Ciphertext>> {
+        self.check(shapes(&[], &packed, &[]).into_iter().chain([keys.1]))?;
+        let rows = run(py, || {
+            let packed: Vec<_> = packed.iter().map(|x| x.get().0.clone()).collect();
+            self.0.unpack(&keys.0, &packed, period, count)
+        });
+        Ok(rows.map_err(refuse)?.into_iter().map(|x| self.ciphertext(x)).collect())
     }
 
     /// Decrypts every slot. The errors in the values depend on the secret key: add noise to them before you show them to

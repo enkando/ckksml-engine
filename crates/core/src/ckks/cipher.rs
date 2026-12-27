@@ -9,8 +9,8 @@ use std::collections::btree_map::Entry;
 use zeroize::Zeroizing;
 
 use super::context::Context;
-use super::integers::Masks;
-use super::keys::{EvaluationKeys, Secret, SwitchKey, errors, uniform};
+use super::integers::{Integers, Masks};
+use super::keys::{EvaluationKeys, Rotation, Secret, SwitchKey, errors, uniform};
 use super::memory::Rows;
 use crate::modulus::Modulus;
 use crate::sample::Seed;
@@ -71,6 +71,8 @@ pub enum Error {
     OtherLevel,
     /// A public number is not finite, or too large for the parameters.
     BadNumber,
+    /// The vectors are not the ones that were packed.
+    OtherPacking,
     /// Another thread asked the program to stop.
     Stopped,
 }
@@ -82,6 +84,7 @@ impl std::fmt::Display for Error {
             Self::NoRotation(k) => write!(f, "there is no key to rotate by {k} slots"),
             Self::OtherLevel => write!(f, "the vector was encoded for another level"),
             Self::BadNumber => write!(f, "a number is too large or not finite"),
+            Self::OtherPacking => write!(f, "the ciphertexts do not hold this number of vectors"),
             Self::Stopped => write!(f, "the computation was stopped"),
         }
     }
@@ -100,11 +103,15 @@ const BLOCK: usize = 512;
 impl Context {
     /// Encrypts at the top level. Missing slots are zero.
     pub fn encrypt(&self, secret: &Secret, slots: &[f64]) -> Ciphertext {
+        self.encrypt_integers(secret, self.integers(slots, self.scale(self.top())))
+    }
+
+    /// Encrypts the coefficients of a polynomial, already scaled, at the top level.
+    pub(super) fn encrypt_integers(&self, secret: &Secret, mut x: Integers) -> Ciphertext {
         let level = self.top();
         let count = self.count(level);
         let (seed, noise) = (Seed::random(), Seed::random());
         let c1 = uniform(self, &seed, 0, count);
-        let mut x = self.integers(slots, self.scale(level));
         x.add(&errors(self, &noise, 0));
         let mut c0 = Rows::unspecified(c1.len());
         self.transform(&x, Some(&Masks { a: &c1, s: &secret.rows, plain: None }), &mut c0);
@@ -437,6 +444,20 @@ impl Context {
         [c0, c1]
     }
 
+    /// `x` under the key that the permutation of `rotation` turns into the secret key.
+    pub(super) fn before_rotation(&self, x: &Ciphertext, rotation: &Rotation) -> [Rows; 2] {
+        if self.has_vectors() {
+            return self.switch_with_vectors(x, &rotation.key);
+        }
+        let [mut s0, mut s1] = self.switch(&x.c1, x.level, &rotation.key);
+        rayon::join(|| self.lower(&mut s0, x.level), || self.lower(&mut s1, x.level));
+        self.for_rows(&mut s0, |i, row| {
+            let m = self.tables()[i].modulus();
+            row.iter_mut().zip(&x.c0[i * self.size()..]).for_each(|(s, &x)| *s = m.add(*s, x));
+        });
+        [s0, s1]
+    }
+
     /// Rotates the slots to the left by `k` positions.
     pub fn rotate(&self, keys: &EvaluationKeys, x: &Ciphertext, k: usize) -> Result<Ciphertext, Error> {
         let k = k % self.slots();
@@ -444,17 +465,7 @@ impl Context {
             return Ok(x.clone());
         }
         let rotation = keys.rotations.get(&k).ok_or(Error::NoRotation(k))?;
-        let [s0, s1] = if self.has_vectors() {
-            self.switch_with_vectors(x, &rotation.key)
-        } else {
-            let [mut s0, mut s1] = self.switch(&x.c1, x.level, &rotation.key);
-            rayon::join(|| self.lower(&mut s0, x.level), || self.lower(&mut s1, x.level));
-            self.for_rows(&mut s0, |i, row| {
-                let m = self.tables()[i].modulus();
-                row.iter_mut().zip(&x.c0[i * self.size()..]).for_each(|(s, &x)| *s = m.add(*s, x));
-            });
-            [s0, s1]
-        };
+        let [s0, s1] = self.before_rotation(x, rotation);
         let n = self.size();
         let (mut c0, mut c1) = (Rows::unspecified(s0.len()), Rows::unspecified(s0.len()));
         self.for_row_pairs(&mut c0, &mut c1, |i, r0, r1| {

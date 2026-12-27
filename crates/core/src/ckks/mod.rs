@@ -10,6 +10,7 @@ pub(crate) mod integers;
 mod keys;
 mod memory;
 mod multiparty;
+mod packed;
 mod program;
 mod vector;
 

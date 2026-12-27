@@ -170,6 +170,8 @@ values take a constant time, or that the memory of a key is erased.
   limits and once a month with its newest version (`ci/security.py`).
 - Each model must give the same predictions as its simulation in ckksml.
 - Vector implementations must give the same bits as the portable one.
+- Every object that is read from bytes is damaged at random, in each change and for hours every week. Reading must refuse
+  it or give an object with exactly those bytes, and computing with that object must not stop the program.
 
 ## Alternatives that were measured
 

@@ -5,7 +5,7 @@
 
 use chacha20::ChaCha20Rng;
 use chacha20::rand_core::{Rng, SeedableRng};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::modulus::Modulus;
 
@@ -71,6 +71,16 @@ impl Seed {
         &self.0
     }
 
+    /// Another seed, number `label`. It is as public as this one.
+    pub fn derived(&self, label: u64) -> Self {
+        // the samplers of a seed use the other half of the streams
+        let mut rng = ChaCha20Rng::from_seed(self.0);
+        rng.set_stream(label | 1 << 63);
+        let mut bytes = [0; 32];
+        rng.fill_bytes(&mut bytes);
+        Self(bytes)
+    }
+
     /// Random values number `stream` of this seed. Different streams are independent.
     pub fn sampler(&self, stream: u64) -> Sampler {
         let mut rng = ChaCha20Rng::from_seed(self.0);
@@ -110,6 +120,39 @@ impl Sampler {
         let (r, sign) = (self.0.next_u64(), (self.0.next_u32() & 1) as i64);
         let magnitude: i64 = TAIL.iter().map(|&t| i64::from(r < t)).sum();
         (magnitude ^ -sign) + sign
+    }
+}
+
+/// Gaussian values with a large standard deviation, as sums of multiples of values of [`Sampler::gaussian`]. Each
+/// multiple is small next to the deviation of the sum before it, so the sums have no gaps and are as close to a discrete
+/// Gaussian as the values themselves (Micciancio and Walter, CRYPTO 2017).
+pub struct WideGaussian(Vec<i64>);
+
+impl WideGaussian {
+    /// Values with standard deviation `sigma`, below `2^46`.
+    pub fn new(sigma: f64) -> Self {
+        assert!(sigma < 2_f64.powi(46), "the sums must be exact");
+        let (mut factors, mut reached) = (vec![1], SIGMA);
+        while reached < sigma {
+            let wanted = ((sigma * sigma - reached * reached).sqrt() / SIGMA).round();
+            let factor = wanted.min((reached / 2.0).floor());
+            if factor < 1.0 {
+                break;
+            }
+            factors.push(factor as i64);
+            reached = reached.hypot(factor * SIGMA);
+        }
+        Self(factors)
+    }
+
+    /// `n` integers, from a seed that nobody else knows.
+    pub fn values(&self, seed: &Seed, stream: u64, n: usize) -> Zeroizing<Vec<f64>> {
+        let mut sampler = seed.sampler(stream);
+        let mut out = Zeroizing::new(vec![0.0; n]);
+        for x in out.iter_mut() {
+            *x = self.0.iter().map(|factor| factor * sampler.gaussian()).sum::<i64>() as f64;
+        }
+        out
     }
 }
 
@@ -183,5 +226,26 @@ mod tests {
     #[test]
     fn seeds_from_the_system_differ() {
         assert_ne!(Seed::random().as_bytes(), Seed::random().as_bytes());
+    }
+
+    #[test]
+    fn wide_gaussians_have_the_requested_deviation_and_no_gaps() {
+        for sigma in [40.0, 2_f64.powi(30)] {
+            let wide = WideGaussian::new(sigma);
+            let mut sampler = Seed::from_bytes([5; 32]).sampler(0);
+            let values: Vec<i64> = (0..40_000).map(|_| wide.0.iter().map(|f| f * sampler.gaussian()).sum()).collect();
+            let moment = |k: i32| values.iter().map(|&x| (x as f64 / sigma).powi(k)).sum::<f64>() / 40_000.0;
+            assert!(moment(1).abs() < 0.03 && (moment(2) - 1.0).abs() < 0.03 && (moment(4) - 3.0).abs() < 0.25);
+            let mut seen = [0; 8];
+            values.iter().for_each(|x| seen[x.rem_euclid(8) as usize] += 1);
+            assert!(seen.iter().all(|&count| (count - 5000_i32).abs() < 400), "{seen:?}");
+        }
+    }
+
+    #[test]
+    fn derived_seeds_differ() {
+        let seed = Seed::from_bytes([1; 32]);
+        assert_ne!(seed.derived(0).as_bytes(), seed.derived(1).as_bytes());
+        assert_eq!(seed.derived(3).as_bytes(), Seed::from_bytes([1; 32]).derived(3).as_bytes());
     }
 }

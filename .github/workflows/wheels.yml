@@ -85,18 +85,23 @@ jobs:
           - { os: ubuntu-22.04, python: "3.12", wheel: linux-x86_64 }
           - { os: ubuntu-24.04, python: "3.13", wheel: linux-x86_64 }
           - { os: ubuntu-24.04, python: "3.14", wheel: linux-x86_64 }
+          - { os: ubuntu-24.04, python: "3.15", wheel: linux-x86_64 }
           - { os: ubuntu-24.04-arm, python: "3.12", wheel: linux-aarch64 }
           - { os: ubuntu-24.04-arm, python: "3.13", wheel: linux-aarch64 }
           - { os: ubuntu-24.04-arm, python: "3.14", wheel: linux-aarch64 }
+          - { os: ubuntu-24.04-arm, python: "3.15", wheel: linux-aarch64 }
           - { os: windows-2025, python: "3.12", wheel: windows-x86_64 }
           - { os: windows-2025, python: "3.13", wheel: windows-x86_64 }
           - { os: windows-2025, python: "3.14", wheel: windows-x86_64 }
+          - { os: windows-2025, python: "3.15", wheel: windows-x86_64 }
           - { os: macos-26-intel, python: "3.12", wheel: macos-x86_64 }
           - { os: macos-26-intel, python: "3.13", wheel: macos-x86_64 }
           - { os: macos-26-intel, python: "3.14", wheel: macos-x86_64 }
+          - { os: macos-26-intel, python: "3.15", wheel: macos-x86_64 }
           - { os: macos-15, python: "3.12", wheel: macos-arm64 }
           - { os: macos-15, python: "3.13", wheel: macos-arm64 }
           - { os: macos-26, python: "3.14", wheel: macos-arm64 }
+          - { os: macos-26, python: "3.15", wheel: macos-arm64 }
     defaults:
       run:
         shell: bash

@@ -1,0 +1,11 @@
+# Weekly update pull requests for the crates and for the GitHub Actions used by the workflows.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
